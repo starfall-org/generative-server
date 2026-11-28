@@ -57,7 +57,7 @@ func (s *Store) ImportMobile(kind string, raw json.RawMessage) error {
 	case "provider":
 		parsed, err := compat.ParseMobileProvider(raw)
 		if err != nil {
-			return ErrImportUnsupported
+			return execution.InvalidField("provider")
 		}
 		fields, _ := parsed.Fields()
 		config, _ := original["config"].(map[string]any)
@@ -66,13 +66,61 @@ func (s *Store) ImportMobile(kind string, raw json.RawMessage) error {
 		}
 		// Account markers on Android are not portable OAuth credentials.
 		if fields.Auth.Method == "oauth" || fields.Auth.OAuthAccountID != nil ||
-			nonempty(config["oauthAccounts"]) || nonempty(config["headers"]) ||
-			nonempty(config["httpProxy"]) || nonempty(config["socksProxy"]) {
+			nonempty(config["oauthAccounts"]) {
+			return execution.UnsupportedField("provider.auth.oauthAccountId")
+		}
+		// Keep arbitrary connection values and discovered model JSON encrypted.
+		private := map[string]any{}
+		for _, field := range []string{"headers", "httpProxy", "socksProxy", "customEndpoints", "customListModelsUrl"} {
+			if value, ok := config[field]; ok {
+				private[field] = value
+				delete(config, field)
+			}
+		}
+		if u, e := url.Parse(fields.BaseURL); e == nil && (u.RawQuery != "" || u.ForceQuery) {
+			private["baseUrl"] = fields.BaseURL
+			u.RawQuery, u.ForceQuery = "", false
+			original["baseUrl"] = u.String()
+		}
+		if value, ok := original["groupId"]; ok {
+			private["groupId"] = value
+		}
+		modelJSON := map[string]any{}
+		if models, ok := config["modelConfigs"].(map[string]any); ok {
+			for mid, item := range models {
+				if model, ok := item.(map[string]any); ok {
+					if value, ok := model["model_json"]; ok {
+						modelJSON[mid] = value
+						delete(model, "model_json")
+					}
+				}
+			}
+		}
+		if len(modelJSON) > 0 {
+			private["modelJSON"] = modelJSON
+		}
+		sanitized, err := json.Marshal(original)
+		if err != nil {
+			return ErrImportUnsupported
+		}
+		parsed, err = compat.ParseMobileProvider(sanitized)
+		if err != nil {
 			return ErrImportUnsupported
 		}
 		safe, err := parsed.StoredMetadataJSON()
 		if err != nil || yaml.Unmarshal(safe, &record) != nil {
 			return ErrImportUnsupported
+		}
+		if len(private) > 0 {
+			encoded, err := json.Marshal(private)
+			if err != nil {
+				return ErrImportUnsupported
+			}
+			ref, err := addSecret("connection", string(encoded))
+			if err != nil {
+				return err
+			}
+			record["connection_ref"] = ref
 		}
 		// Folder membership is local organization, not part of the connection.
 		delete(record, "groupId")
@@ -90,7 +138,7 @@ func (s *Store) ImportMobile(kind string, raw json.RawMessage) error {
 			if value == "" {
 				value = key
 			}
-			if value == "" {
+			if value == "" && config["multipleApiKeys"] != true {
 				method = "none"
 			} else {
 				method = "platform_default"
@@ -107,10 +155,16 @@ func (s *Store) ImportMobile(kind string, raw json.RawMessage) error {
 				method = "custom_header"
 			}
 		}
+		if value == "" && config["multipleApiKeys"] != true {
+			method = "none"
+		}
 		auth := map[string]any{"method": method}
 		switch method {
 		case "none", "platform_default", "bearer_token":
 		case "custom_header", "query_param":
+			if key == "" && method == "query_param" {
+				key = "key"
+			}
 			if !execution.ValidAuthKey(method, key) {
 				return ErrImportUnsupported
 			}
@@ -147,9 +201,7 @@ func (s *Store) ImportMobile(kind string, raw json.RawMessage) error {
 			}
 			metadata["apiKeys"] = keys
 		}
-		if method != "none" && auth["credential_ref"] == nil && metadata["multipleApiKeys"] != true {
-			return ErrImportUnsupported
-		}
+
 		models, _ := metadata["modelConfigs"].(map[string]any)
 		if models == nil {
 			models = map[string]any{}

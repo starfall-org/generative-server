@@ -2,6 +2,8 @@ package execution
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -20,29 +22,42 @@ import (
 // Configuration is supplied by the paired Android client during handoff.
 // Never write this structure to a file, environment variable, or log.
 type State struct {
-	HTTPClient       *http.Client `json:"-"`
-	WireAuthMethod   string       `json:"-"`
-	WireAuthKey      string       `json:"-"`
-	WireAuthValue    string       `json:"-"`
-	Provider         Provider     `json:"provider"`
-	Conversation     []Message    `json:"conversation"`
-	MCP              []MCPServer  `json:"mcp,omitempty"`
-	SelectedSkillIDs []string     `json:"selected_skill_ids,omitempty"`
+	HTTPClient        *http.Client      `json:"-"`
+	WireAuthMethod    string            `json:"-"`
+	WireAuthKey       string            `json:"-"`
+	WireAuthValue     string            `json:"-"`
+	Headers           map[string]string `json:"-"`
+	Endpoint          string            `json:"-"`
+	BaseQuery         string            `json:"-"`
+	AnthropicCache    *anthropicCache   `json:"-"`
+	AnthropicThinking map[string]any    `json:"-"`
+	Proxy             *url.URL          `json:"-"`
+	ThinkingPassback  bool              `json:"-"`
+	Provider          Provider          `json:"provider"`
+	Conversation      []Message         `json:"conversation"`
+	MCP               []MCPServer       `json:"mcp,omitempty"`
+	SelectedSkillIDs  []string          `json:"selected_skill_ids,omitempty"`
 }
 type Provider struct {
-	ID          string   `json:"id,omitempty"`
-	Platform    string   `json:"platform"`
-	APIKey      string   `json:"api_key"`
-	Model       string   `json:"model"`
-	BaseURL     string   `json:"base_url,omitempty"`
-	MaxTokens   int64    `json:"max_tokens,omitempty"`
-	Temperature *float64 `json:"temperature,omitempty"`
-	TopP        *float64 `json:"top_p,omitempty"`
-	TopK        *int     `json:"top_k,omitempty"`
+	ID              string   `json:"id,omitempty"`
+	Platform        string   `json:"platform"`
+	APIKey          string   `json:"api_key"`
+	Model           string   `json:"model"`
+	BaseURL         string   `json:"base_url,omitempty"`
+	MaxTokens       int64    `json:"max_tokens,omitempty"`
+	Temperature     *float64 `json:"temperature,omitempty"`
+	TopP            *float64 `json:"top_p,omitempty"`
+	TopK            *int     `json:"top_k,omitempty"`
+	ReasoningEffort string   `json:"-"`
+	SupportsVision  bool     `json:"-"`
+	NonStreaming    bool     `json:"-"`
+	APIVersion      string   `json:"-"`
 }
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role        string       `json:"role"`
+	Content     string       `json:"content"`
+	Reasoning   string       `json:"-"`
+	Attachments []Attachment `json:"-"`
 }
 type MCPServer struct {
 	Protocol string            `json:"protocol,omitempty"`
@@ -86,22 +101,22 @@ func (r State) ValidateModel() error {
 		return errors.New("unsupported model platform")
 	}
 	if p.APIKey == "" || len(p.APIKey) > 16*1024 {
-		return errors.New("missing or invalid provider API key")
+		return InvalidField("provider.auth.value")
 	}
 	if strings.TrimSpace(p.Model) == "" || len(p.Model) > 256 {
-		return errors.New("missing or invalid model")
+		return InvalidField("provider.modelId")
 	}
 	if p.Temperature != nil && (*p.Temperature < 0 || *p.Temperature > 2) {
-		return errors.New("invalid temperature")
+		return InvalidField("provider.modelConfig.temperature")
 	}
 	if p.TopP != nil && (*p.TopP < 0 || *p.TopP > 1) {
-		return errors.New("invalid top_p")
+		return InvalidField("provider.modelConfig.top_p")
 	}
-	if p.TopK != nil && (*p.TopK < 1 || *p.TopK > 1000) {
-		return errors.New("invalid top_k")
+	if p.TopK != nil && (*p.TopK < 1 || int64(*p.TopK) > 2147483647) {
+		return InvalidField("provider.modelConfig.top_k")
 	}
-	if p.MaxTokens < 0 || p.MaxTokens > 131072 {
-		return errors.New("invalid max_tokens")
+	if p.MaxTokens < 0 || p.MaxTokens > 2147483647 {
+		return InvalidField("provider.config.maxTokens")
 	}
 	if err := validateRemoteEndpoint(p.BaseURL); err != nil {
 		return err
@@ -182,7 +197,25 @@ func streamOpenAIResponses(ctx context.Context, s State, emit func(OutputEvent))
 	client := openai.NewClient(openAIOptions(s)...)
 	input := make(responses.ResponseInputParam, 0, len(s.Conversation))
 	for _, m := range s.Conversation {
-		input = append(input, responses.ResponseInputItemParamOfMessage(m.Content, responses.EasyInputMessageRole(m.Role)))
+		role := responses.EasyInputMessageRole(m.Role)
+		if len(m.Attachments) == 0 {
+			input = append(input, responses.ResponseInputItemParamOfMessage(m.Content, role))
+			continue
+		}
+		parts := make(responses.ResponseInputMessageContentListParam, 0, len(m.Attachments)+1)
+		if m.Content != "" {
+			parts = append(parts, responses.ResponseInputContentParamOfInputText(m.Content))
+		}
+		for _, a := range m.Attachments {
+			if mediaType := a.imageType(); mediaType != "" {
+				part := responses.ResponseInputContentParamOfInputImage("auto")
+				part.OfInputImage.ImageURL = openai.String(a.dataURL(mediaType))
+				parts = append(parts, part)
+			} else {
+				parts = append(parts, responses.ResponseInputContentParamOfInputText(a.text()))
+			}
+		}
+		input = append(input, responses.ResponseInputItemParamOfMessage(parts, role))
 	}
 	params := responses.ResponseNewParams{
 		Model: openai.ChatModel(s.Provider.Model),
@@ -197,7 +230,19 @@ func streamOpenAIResponses(ctx context.Context, s State, emit func(OutputEvent))
 	if s.Provider.TopP != nil {
 		params.TopP = openai.Float(*s.Provider.TopP)
 	}
-	stream := client.Responses.NewStreaming(ctx, params)
+	var opts []openaioption.RequestOption
+	if s.Provider.ReasoningEffort != "" {
+		opts = append(opts, openaioption.WithJSONSet("reasoning.effort", s.Provider.ReasoningEffort))
+	}
+	if s.Provider.NonStreaming {
+		result, err := client.Responses.New(ctx, params, opts...)
+		if err != nil {
+			return err
+		}
+		emitText(emit, OutputText, result.OutputText())
+		return nil
+	}
+	stream := client.Responses.NewStreaming(ctx, params, opts...)
 	defer stream.Close()
 	for stream.Next() {
 		event := stream.Current()
@@ -225,9 +270,28 @@ func streamOpenAIChat(ctx context.Context, s State, emit func(OutputEvent)) erro
 		case "developer":
 			messages = append(messages, openai.DeveloperMessage(m.Content))
 		case "assistant":
-			messages = append(messages, openai.AssistantMessage(m.Content))
+			msg := openai.AssistantMessage(m.Content)
+			if s.ThinkingPassback && m.Reasoning != "" {
+				msg.OfAssistant.SetExtraFields(map[string]any{"reasoning_content": m.Reasoning})
+			}
+			messages = append(messages, msg)
 		case "user":
-			messages = append(messages, openai.UserMessage(m.Content))
+			if len(m.Attachments) == 0 {
+				messages = append(messages, openai.UserMessage(m.Content))
+				continue
+			}
+			parts := make([]openai.ChatCompletionContentPartUnionParam, 0, len(m.Attachments)+1)
+			if m.Content != "" {
+				parts = append(parts, openai.TextContentPart(m.Content))
+			}
+			for _, a := range m.Attachments {
+				if mediaType := a.imageType(); mediaType != "" {
+					parts = append(parts, openai.ImageContentPart(openai.ChatCompletionContentPartImageImageURLParam{URL: a.dataURL(mediaType)}))
+				} else {
+					parts = append(parts, openai.TextContentPart(a.text()))
+				}
+			}
+			messages = append(messages, openai.UserMessage(parts))
 		}
 	}
 	params := openai.ChatCompletionNewParams{Model: openai.ChatModel(s.Provider.Model), Messages: messages}
@@ -240,7 +304,30 @@ func streamOpenAIChat(ctx context.Context, s State, emit func(OutputEvent)) erro
 	if s.Provider.TopP != nil {
 		params.TopP = openai.Float(*s.Provider.TopP)
 	}
-	stream := client.Chat.Completions.NewStreaming(ctx, params)
+	var opts []openaioption.RequestOption
+	if s.Provider.ReasoningEffort != "" {
+		opts = append(opts, openaioption.WithJSONSet("reasoning_effort", s.Provider.ReasoningEffort))
+	}
+	if s.Provider.NonStreaming {
+		result, err := client.Chat.Completions.New(ctx, params, opts...)
+		if err != nil {
+			return err
+		}
+		for _, choice := range result.Choices {
+			var extras struct {
+				ReasoningContent string `json:"reasoning_content"`
+				Reasoning        string `json:"reasoning"`
+			}
+			_ = json.Unmarshal([]byte(choice.Message.RawJSON()), &extras)
+			if extras.ReasoningContent == "" {
+				extras.ReasoningContent = extras.Reasoning
+			}
+			emitText(emit, OutputReasoning, extras.ReasoningContent)
+			emitText(emit, OutputText, choice.Message.Content)
+		}
+		return nil
+	}
+	stream := client.Chat.Completions.NewStreaming(ctx, params, opts...)
 	defer stream.Close()
 	for stream.Next() {
 		for _, choice := range stream.Current().Choices {
@@ -272,7 +359,18 @@ func streamAnthropic(ctx context.Context, s State, emit func(OutputEvent)) error
 		case "system", "developer":
 			system = append(system, anthropic.TextBlockParam{Text: m.Content})
 		case "user":
-			messages = append(messages, anthropic.NewUserMessage(anthropic.NewTextBlock(m.Content)))
+			parts := make([]anthropic.ContentBlockParamUnion, 0, len(m.Attachments)+1)
+			if m.Content != "" || len(m.Attachments) == 0 {
+				parts = append(parts, anthropic.NewTextBlock(m.Content))
+			}
+			for _, a := range m.Attachments {
+				if mediaType := a.imageType(); mediaType != "" {
+					parts = append(parts, anthropic.NewImageBlockBase64(mediaType, base64.StdEncoding.EncodeToString(a.Data)))
+				} else {
+					parts = append(parts, anthropic.NewTextBlock(a.text()))
+				}
+			}
+			messages = append(messages, anthropic.NewUserMessage(parts...))
 		case "assistant":
 			messages = append(messages, anthropic.NewAssistantMessage(anthropic.NewTextBlock(m.Content)))
 		}
@@ -284,8 +382,58 @@ func streamAnthropic(ctx context.Context, s State, emit func(OutputEvent)) error
 	if max == 0 {
 		max = 4096
 	}
+	if cache := s.AnthropicCache; cache != nil && cache.Enabled {
+		ttl := anthropic.CacheControlEphemeralTTL("5m")
+		if cache.TTL == "ONE_HOUR" {
+			ttl = "1h"
+		}
+		point := anthropic.CacheControlEphemeralParam{TTL: ttl}
+		if cache.CacheSystem && len(system) > 0 {
+			system[len(system)-1].CacheControl = point
+		}
+		if cache.CacheConversation && len(messages) > 0 {
+			lastMessage := messages[len(messages)-1]
+			var last []anthropic.ContentBlockParamUnion
+			if lastMessage.OfUser != nil {
+				last = lastMessage.OfUser.Content
+			} else if lastMessage.OfAssistant != nil {
+				last = lastMessage.OfAssistant.Content
+			}
+			if len(last) > 0 && last[len(last)-1].OfText != nil {
+				last[len(last)-1].OfText.CacheControl = point
+			}
+		}
+	}
 	params := anthropic.MessageNewParams{Model: anthropic.Model(s.Provider.Model), MaxTokens: max, Messages: messages, System: system}
-	stream := client.Messages.NewStreaming(ctx, params)
+	var opts []anthropicoption.RequestOption
+	if s.Provider.Temperature != nil {
+		opts = append(opts, anthropicoption.WithJSONSet("temperature", *s.Provider.Temperature))
+	}
+	if s.Provider.TopP != nil {
+		opts = append(opts, anthropicoption.WithJSONSet("top_p", *s.Provider.TopP))
+	}
+	if s.Provider.TopK != nil {
+		opts = append(opts, anthropicoption.WithJSONSet("top_k", *s.Provider.TopK))
+	}
+	for key, value := range s.AnthropicThinking {
+		opts = append(opts, anthropicoption.WithJSONSet(key, value))
+	}
+	if s.Provider.NonStreaming {
+		result, err := client.Messages.New(ctx, params, opts...)
+		if err != nil {
+			return err
+		}
+		for _, block := range result.Content {
+			switch block.Type {
+			case "text":
+				emitText(emit, OutputText, block.Text)
+			case "thinking":
+				emitText(emit, OutputReasoning, block.Thinking)
+			}
+		}
+		return nil
+	}
+	stream := client.Messages.NewStreaming(ctx, params, opts...)
 	defer stream.Close()
 	toolKeys := make(map[string]string)
 	for stream.Next() {
@@ -305,6 +453,9 @@ func streamGemini(ctx context.Context, s State, emit func(OutputEvent)) error {
 	if s.Provider.BaseURL != "" {
 		cfg.HTTPOptions.BaseURL = s.Provider.BaseURL
 	}
+	if s.Provider.APIVersion != "" {
+		cfg.HTTPOptions.APIVersion = s.Provider.APIVersion
+	}
 	if s.HTTPClient != nil {
 		attempts := int32(1)
 		cfg.HTTPOptions.RetryOptions = &genai.HTTPRetryOptions{Attempts: &attempts}
@@ -320,7 +471,18 @@ func streamGemini(ctx context.Context, s State, emit func(OutputEvent)) error {
 		case "system", "developer":
 			system = append(system, m.Content)
 		case "user":
-			contents = append(contents, genai.NewContentFromText(m.Content, genai.RoleUser))
+			parts := make([]*genai.Part, 0, len(m.Attachments)+1)
+			if m.Content != "" || len(m.Attachments) == 0 {
+				parts = append(parts, genai.NewPartFromText(m.Content))
+			}
+			for _, a := range m.Attachments {
+				if mediaType := a.imageType(); mediaType != "" {
+					parts = append(parts, genai.NewPartFromBytes(a.Data, mediaType))
+				} else {
+					parts = append(parts, genai.NewPartFromText(a.text()))
+				}
+			}
+			contents = append(contents, genai.NewContentFromParts(parts, genai.RoleUser))
 		case "assistant":
 			contents = append(contents, genai.NewContentFromText(m.Content, genai.RoleModel))
 		}
@@ -347,7 +509,24 @@ func streamGemini(ctx context.Context, s State, emit func(OutputEvent)) error {
 	if s.Provider.MaxTokens > 0 {
 		config.MaxOutputTokens = int32(s.Provider.MaxTokens)
 	}
+	if effort := s.Provider.ReasoningEffort; effort != "" {
+		config.ThinkingConfig = &genai.ThinkingConfig{IncludeThoughts: effort != "none"}
+		if effort == "none" {
+			zero := int32(0)
+			config.ThinkingConfig.ThinkingBudget = &zero
+		} else if effort != "active" {
+			config.ThinkingConfig.ThinkingLevel = genai.ThinkingLevel(strings.ToUpper(effort))
+		}
+	}
 	var nextTool int
+	if s.Provider.NonStreaming {
+		result, err := client.Models.GenerateContent(ctx, s.Provider.Model, contents, config)
+		if err != nil {
+			return err
+		}
+		emitGeminiOutput(result, &nextTool, emit)
+		return nil
+	}
 	for result, err := range client.Models.GenerateContentStream(ctx, s.Provider.Model, contents, config) {
 		if err != nil {
 			return fmt.Errorf("Gemini stream failed: %w", err)

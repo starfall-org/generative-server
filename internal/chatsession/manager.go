@@ -86,9 +86,11 @@ type Manager struct {
 	mu                 sync.Mutex
 	transferMu         sync.Mutex
 	uploads            map[string]*chunkUpload
+	attachments        attachmentUploads
 	sessions           map[string]*session
 	store              *chatstore.Store
 	allowLocalAPI      bool
+	allowProviderProxy bool
 	storedResolver     func(json.RawMessage) (json.RawMessage, error)
 	storedMCPResolver  func(json.RawMessage, json.RawMessage, string) (json.RawMessage, error)
 	storedToolResolver func(json.RawMessage) (json.RawMessage, error)
@@ -696,6 +698,7 @@ func (m *Manager) release(id string, s *session) {
 func (m *Manager) Revoke(owner string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.attachments.revoke(owner)
 	for id, s := range m.sessions {
 		if owner == "" || s.owner == owner {
 			m.release(id, s)
@@ -706,6 +709,11 @@ func (m *Manager) AllowLocalAPI(allow bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.allowLocalAPI = allow
+}
+func (m *Manager) AllowProviderProxy(allow bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.allowProviderProxy = allow
 }
 func (m *Manager) touch(id string, s *session) {
 	if s.timer != nil {

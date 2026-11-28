@@ -72,6 +72,26 @@ sh install-generative.sh
 
 The installer selects the binary for your OS/CPU, verifies it against the release's `SHA256SUMS` manifest, atomically installs `generative`, and installs and starts the user service. It prefers a writable directory on your existing `PATH`. Otherwise it uses `~/.local/bin` and adds it to your login shell's `PATH` configuration (open a new shell afterward). **No `sudo` is invoked automatically.** It requires `curl`, `python3` and `sha256sum` or `shasum`. Review the downloaded script before executing it. To pin a particular release, set `SERVERSIDE_TAG=v0.5.0-alpha` when running the script. Set `INSTALL_DIR=/absolute/path` to use a different writable directory.
 
+### Update an existing CLI
+
+```sh
+generative update --check
+generative update
+generative update --tag v0.5.4-alpha  # optionally select a specific release
+generative update --force             # reinstall the selected release
+```
+
+The self-updater selects the most recently published release, including
+pre-releases (the same policy as the installer). It downloads the matching
+Linux/macOS binary and `SHA256SUMS` directly from GitHub over HTTPS, verifies
+the SHA-256 digest, and atomically replaces the currently invoked executable.
+It needs write access to the executable's directory and never invokes sudo.
+It does not require Go, curl or Python. The configuration, catalog, secrets,
+chat history and service settings are unchanged. A running daemon continues
+using its existing binary until restarted; run `generative service restart`
+when it is safe to interrupt active sessions. Older CLIs without the update
+command need one initial installation of a release that contains it.
+
 To build from source instead, install Go 1.26.10+ and run:
 
 ```sh

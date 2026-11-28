@@ -45,7 +45,7 @@ func main() {
 }
 func usage() {
 	fmt.Fprintln(os.Stderr, "generative: paired session runtime")
-	fmt.Fprintln(os.Stderr, "Commands: serve, service, handshake --stdio, pair, stream, web, manage, version, config, provider, model, mcp, profile, tool, chat")
+	fmt.Fprintln(os.Stderr, "Commands: serve, service, handshake --stdio, pair, stream, web, manage, version, update, config, provider, model, mcp, profile, tool, chat")
 }
 func defaultIPC() string {
 	dir, _ := os.UserConfigDir()
@@ -173,6 +173,8 @@ func run(args []string) error {
 		return bridgeStream(conn, os.Stdin, os.Stdout)
 	case "manage":
 		return runManage(args[1:], os.Stdin, os.Stdout)
+	case "update":
+		return runUpdate(args[1:])
 	case "version":
 		fmt.Println("generative", version)
 		return nil
@@ -976,6 +978,7 @@ func run(args []string) error {
 		onlyHTTP := fs.Bool("http-only", false, "disable the legacy pairing WebSocket (v5 WebSocket remains enabled)")
 		allowPublic := fs.Bool("allow-public-http", false, "dangerous: allow plain HTTP binding beyond loopback")
 		allowLocalAPI := fs.Bool("allow-local-api", false, "allow v5 runtime connections to loopback API endpoints")
+		allowProviderProxy := fs.Bool("allow-provider-proxy", false, "allow paired clients to use trusted HTTP/SOCKS5 provider proxies")
 		enableTerminal := fs.Bool("enable-terminal", false, "enable remote terminal creation and shell execution for authenticated clients")
 		terminalCWD := fs.String("terminal-cwd", "", "working directory for remote terminal shells; defaults to current directory")
 		enableAgent := fs.Bool("enable-agent", false, "allow paired clients to control structured Claude Code, Codex and OpenCode sessions")
@@ -1031,7 +1034,7 @@ func run(args []string) error {
 			WebOrigin: *webOrigin, WebTrustedProxy: *webProxy,
 			WebPasswordOverride: startupOverride, AllowPublicWebWithoutPassword: *allowPublicPasswordless,
 			Password: *password, Human: *human, HTTPOnly: *onlyHTTP, LegacyPairing: *allowLegacyPairing,
-			AllowPublicHTTP: *allowPublic, AllowLocalAPI: *allowLocalAPI,
+			AllowPublicHTTP: *allowPublic, AllowLocalAPI: *allowLocalAPI, AllowProviderProxy: *allowProviderProxy,
 			EnableTerminal: *enableTerminal, TerminalCWD: *terminalCWD,
 			EnableAgent: *enableAgent, AgentRoot: *agentRoot,
 		}

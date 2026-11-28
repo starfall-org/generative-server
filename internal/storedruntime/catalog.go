@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"github.com/starfall-org/generative-server/internal/catalog"
+	"github.com/starfall-org/generative-server/internal/execution"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -36,6 +37,8 @@ type Model struct {
 	TextGeneration bool   `json:"text_generation"`
 	ContextLimit   *int   `json:"context_limit"`
 	OutputLimit    *int   `json:"output_limit"`
+	ErrorCode      string `json:"error_code,omitempty"`
+	ErrorField     string `json:"error_field,omitempty"`
 }
 
 func ReadCatalog(dir string) (Catalog, error) { return ReadCatalogValidated(dir, nil) }
@@ -124,6 +127,14 @@ func ReadCatalogValidated(dir string, validate func(json.RawMessage) error) (Cat
 			}
 			text := cfg.Type == "" || cfg.Type == "TEXT_GENERATION"
 			availability := "available"
+			var configErr error
+			check := func(raw json.RawMessage) bool {
+				if validate == nil {
+					return true
+				}
+				configErr = validate(raw)
+				return configErr == nil
+			}
 			if p.Config.Multiple {
 				// Provider/model configuration is independent of the credential value;
 				// check one available explicit key without returning its secret.
@@ -142,7 +153,7 @@ func ReadCatalogValidated(dir string, validate func(json.RawMessage) error) (Cat
 					switch {
 					case e != nil:
 						availability = "unavailable"
-					case validate != nil && validate(resolved) != nil:
+					case !check(resolved):
 						availability = "unsupported"
 					default:
 						availability = "key_selection_required"
@@ -151,7 +162,7 @@ func ReadCatalogValidated(dir string, validate func(json.RawMessage) error) (Cat
 			} else {
 				raw, _ := json.Marshal(map[string]string{"source": "stored", "provider_id": p.ID, "model_id": id})
 				resolved, e := Resolve(dir, raw)
-				if e == nil && validate != nil && validate(resolved) != nil {
+				if e == nil && !check(resolved) {
 					availability = "unsupported"
 				}
 				if errors.Is(e, ErrAuth) {
@@ -168,7 +179,12 @@ func ReadCatalogValidated(dir string, validate func(json.RawMessage) error) (Cat
 			if !text {
 				availability = "unsupported"
 			}
-			entry.Models = append(entry.Models, Model{ID: id, Name: name, Availability: availability, TextGeneration: text})
+			model := Model{ID: id, Name: name, Availability: availability, TextGeneration: text}
+			var ce *execution.ConfigurationError
+			if errors.As(configErr, &ce) {
+				model.ErrorCode, model.ErrorField = ce.Code, ce.Field
+			}
+			entry.Models = append(entry.Models, model)
 		}
 		sort.Slice(entry.Models, func(i, j int) bool { return entry.Models[i].ID < entry.Models[j].ID })
 		out.Providers = append(out.Providers, entry)

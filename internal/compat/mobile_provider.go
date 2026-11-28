@@ -68,7 +68,7 @@ func providerFields(raw []byte) (ProviderFields, error) {
 	if f.BaseURL != "" {
 		u, err := url.Parse(f.BaseURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
-			u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			u.User != nil || u.Fragment != "" {
 			return ProviderFields{}, ErrMobileProvider
 		}
 	}
@@ -107,7 +107,7 @@ func validateProviderConfig(config map[string]json.RawMessage) error {
 		seen := map[string]bool{}
 		for _, item := range keys {
 			var fields map[string]json.RawMessage
-			if json.Unmarshal(item, &fields) != nil || fields == nil || !mediaPresent(fields, "id", "label") {
+			if json.Unmarshal(item, &fields) != nil || fields == nil || !mediaPresent(fields, "id") || !mediaNonNull(fields, "label", "value") {
 				return ErrMobileProvider
 			}
 			var id string

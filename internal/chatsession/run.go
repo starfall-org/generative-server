@@ -7,8 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -129,10 +127,8 @@ func (m *Manager) Subscribe(owner, id string) (<-chan struct{}, func(), error) {
 	}, nil
 }
 
-// Run supports text-only conversations with the existing provider adapters.
-// Media and tools are explicitly refused until their execution is implemented.
-func (m *Manager) Run(owner, id, requestID, content string) error {
-	if requestID == "" || len(requestID) > 128 || content == "" || len(content) > 64<<10 {
+func (m *Manager) Run(owner, id, requestID, content string, attachmentIDs ...string) error {
+	if requestID == "" || len(requestID) > 128 || (content == "" && len(attachmentIDs) == 0) || len(content) > 64<<10 {
 		return ErrInvalid
 	}
 	m.mu.Lock()
@@ -142,8 +138,21 @@ func (m *Manager) Run(owner, id, requestID, content string) error {
 		return ErrNotFound
 	}
 	m.touch(id, s)
+	if len(attachmentIDs) > maxAttachmentFiles {
+		return ErrAttachmentLimit
+	}
+	normalized := make([]string, len(attachmentIDs))
+	for i, uploadID := range attachmentIDs {
+		if !uploadUUID.MatchString(uploadID) {
+			return ErrInvalid
+		}
+		normalized[i] = strings.ToLower(uploadID)
+	}
 	contentDigest := sha256.Sum256([]byte(content))
 	fingerprint := "run:" + hex.EncodeToString(contentDigest[:])
+	if len(normalized) > 0 {
+		fingerprint += ":" + strings.Join(normalized, ",")
+	}
 	if prior, ok := s.started[requestID]; ok {
 		if prior == fingerprint {
 			return nil
@@ -213,13 +222,30 @@ func (m *Manager) Run(owner, id, requestID, content string) error {
 		return ErrSecretLeak
 	}
 	for _, message := range state.Conversation {
-		if hasSecret(message.Content, secrets) {
+		if hasSecret(message.Content, secrets) || (state.ThinkingPassback && hasSecret(message.Reasoning, secrets)) {
 			return ErrSecretLeak
 		}
 	}
-	state.HTTPClient = execution.SafeHTTPClient(m.allowLocalAPI)
-	state.HTTPClient = execution.WithWireAuth(state.HTTPClient, state.WireAuthMethod, state.WireAuthKey, state.WireAuthValue)
+	refs, blobs, err := m.attachments.resolve(owner, normalized)
+	if err != nil {
+		return err
+	}
+	state.Conversation[len(state.Conversation)-1].Attachments = modelAttachments(refs)
+	if err = m.resolveRunAttachments(owner, id, &state, blobs, secrets); err != nil {
+		return err
+	}
+	if err = state.ValidateAttachments(); err != nil {
+		return err
+	}
+	state.HTTPClient, err = execution.ProviderHTTPClient(state, m.allowLocalAPI, m.allowProviderProxy)
+	if err != nil {
+		return err
+	}
 	if err = state.ValidateModel(); err != nil {
+		var ce *execution.ConfigurationError
+		if errors.As(err, &ce) {
+			return err
+		}
 		return ErrInvalid
 	}
 	userID, err := randomID()
@@ -241,6 +267,9 @@ func (m *Manager) Run(owner, id, requestID, content string) error {
 	now := time.Now().UTC()
 	makeMsg := func(mid, role, text string, interrupted bool, output *runOutput) json.RawMessage {
 		version := map[string]any{"content": text, "timestamp": strconv.FormatInt(now.UnixMilli(), 10), "files": []string{}, "toolActivity": []any{}, "generation_interrupted": interrupted, "provider_id": state.Provider.ID, "model_id": state.Provider.Model, "model_display_name": state.Provider.Model}
+		if role == "user" && len(refs) > 0 {
+			version["server_attachments"] = refs
+		}
 		if output != nil {
 			output.applyToVersion(version)
 		}
@@ -270,7 +299,7 @@ func (m *Manager) Run(owner, id, requestID, content string) error {
 	if err != nil {
 		return err
 	}
-	snap, err := m.store.SaveRunCompared(id, owner, opID(requestID, "user"), s.revision, s.conversation, initial, requestID, "started")
+	snap, err := m.store.StartRunWithAttachments(id, owner, opID(requestID, "user"), s.revision, s.conversation, initial, requestID, blobs)
 	if err != nil {
 		lease()
 		return err
@@ -426,8 +455,15 @@ func (m *Manager) Run(owner, id, requestID, content string) error {
 // ValidateStoredRuntime uses the same adapter/config validation as a text run,
 // without performing network I/O or exposing resolved credentials.
 func ValidateStoredRuntime(raw json.RawMessage) error {
+	return ValidateStoredRuntimePolicy(raw, false, false)
+}
+
+func ValidateStoredRuntimePolicy(raw json.RawMessage, allowLocal, allowProxy bool) error {
 	state, err := runtimeState(raw, json.RawMessage(`{"messages":[]}`), "probe")
 	if err != nil {
+		return err
+	}
+	if _, err := execution.ProviderHTTPClient(state, allowLocal, allowProxy); err != nil {
 		return err
 	}
 	return state.ValidateModel()
@@ -435,24 +471,12 @@ func ValidateStoredRuntime(raw json.RawMessage) error {
 
 func runtimeState(raw, conversation json.RawMessage, content string) (execution.State, error) {
 	var v struct {
-		Source   string `json:"source"`
-		Provider struct {
-			ID          string          `json:"id"`
-			Type        string          `json:"type"`
-			BaseURL     string          `json:"baseUrl"`
-			ModelID     string          `json:"modelId"`
-			ModelConfig json.RawMessage `json:"modelConfig"`
-			Config      json.RawMessage `json:"config"`
-			Auth        struct {
-				Method string `json:"method"`
-				Key    string `json:"key"`
-				Value  string `json:"value"`
-			} `json:"auth"`
-		} `json:"provider"`
-		MCP          []json.RawMessage `json:"mcp"`
-		CustomTools  []json.RawMessage `json:"customTools"`
-		ToolSettings json.RawMessage   `json:"toolSettings"`
-		Instructions map[string]string `json:"instructions"`
+		Source       string                   `json:"source"`
+		Provider     execution.MobileProvider `json:"provider"`
+		MCP          []json.RawMessage        `json:"mcp"`
+		CustomTools  []json.RawMessage        `json:"customTools"`
+		ToolSettings json.RawMessage          `json:"toolSettings"`
+		Instructions map[string]string        `json:"instructions"`
 	}
 	if json.Unmarshal(raw, &v) != nil || v.Source != "mobile_ephemeral" {
 		return execution.State{}, ErrUnsupported
@@ -466,59 +490,9 @@ func runtimeState(raw, conversation json.RawMessage, content string) (execution.
 			return execution.State{}, ErrUnsupported
 		}
 	}
-	temperature, topP, topK, err := modelConfig(v.Provider.ModelConfig)
+	state, err := execution.ResolveMobileProvider(v.Provider)
 	if err != nil {
 		return execution.State{}, err
-	}
-	responsesAPI, maxTokens, err := providerConfig(v.Provider.Config, v.Provider.ModelID)
-	if err != nil {
-		return execution.State{}, err
-	}
-	platform := map[string]string{"openai": "openai-chat", "openai_responses": "openai-responses", "anthropic": "anthropic", "google": "gemini"}[v.Provider.Type]
-	if responsesAPI {
-		if platform != "openai-chat" && platform != "openai-responses" {
-			return execution.State{}, ErrUnsupported
-		}
-		platform = "openai-responses"
-	}
-
-	if platform == "" {
-		return execution.State{}, ErrProvider
-	}
-	if (platform == "openai-chat" || platform == "openai-responses") && topK != nil {
-		return execution.State{}, ErrUnsupported
-	}
-	if platform == "anthropic" && (temperature != nil || topP != nil || topK != nil) {
-		return execution.State{}, ErrUnsupported
-	}
-	method, key, secret := v.Provider.Auth.Method, v.Provider.Auth.Key, v.Provider.Auth.Value
-	if method == "" {
-		method = "platform_default"
-	}
-	if method == "platform_default" && secret == "" {
-		secret = key
-	}
-	if method != "platform_default" && v.Provider.BaseURL != "" {
-		u, err := url.Parse(v.Provider.BaseURL)
-		if err != nil || u.Query().Has("key") {
-			return execution.State{}, ErrUnsupported
-		}
-	}
-	switch method {
-	case "platform_default", "bearer_token", "oauth":
-		if secret == "" {
-			if method == "oauth" {
-				return execution.State{}, ErrAuthRequired
-			}
-			return execution.State{}, ErrRuntime
-		}
-	case "none":
-	case "custom_header", "query_param":
-		if key == "" || secret == "" || !execution.ValidAuthKey(method, key) {
-			return execution.State{}, ErrInvalid
-		}
-	default:
-		return execution.State{}, ErrUnsupported
 	}
 
 	var c struct {
@@ -528,6 +502,7 @@ func runtimeState(raw, conversation json.RawMessage, content string) (execution.
 			Versions []struct {
 				Content      string            `json:"content"`
 				Files        []string          `json:"files"`
+				Attachments  []attachmentRef   `json:"server_attachments"`
 				ToolActivity []json.RawMessage `json:"toolActivity"`
 				Reasoning    string            `json:"reasoning_content"`
 				Signature    string            `json:"reasoning_signature"`
@@ -544,11 +519,7 @@ func runtimeState(raw, conversation json.RawMessage, content string) (execution.
 	if json.Unmarshal(conversation, &c) != nil {
 		return execution.State{}, ErrInvalid
 	}
-	apiKey := secret
-	if method == "none" || method == "custom_header" || method == "query_param" {
-		apiKey = "unused"
-	}
-	state := execution.State{Provider: execution.Provider{ID: v.Provider.ID, Platform: platform, APIKey: apiKey, Model: v.Provider.ModelID, BaseURL: v.Provider.BaseURL, MaxTokens: maxTokens, Temperature: temperature, TopP: topP, TopK: topK}, WireAuthMethod: method, WireAuthKey: key, WireAuthValue: secret}
+
 	if len(c.Prompts) > 32 || len(v.Instructions) > 32 {
 		return execution.State{}, ErrInvalid
 	}
@@ -608,7 +579,7 @@ func runtimeState(raw, conversation json.RawMessage, content string) (execution.
 		if role == "model" {
 			role = "assistant"
 		}
-		state.Conversation = append(state.Conversation, execution.Message{Role: role, Content: ver.Content})
+		state.Conversation = append(state.Conversation, execution.Message{Role: role, Content: ver.Content, Reasoning: ver.Reasoning, Attachments: modelAttachments(ver.Attachments)})
 	}
 	state.Conversation = append(state.Conversation, execution.Message{Role: "user", Content: content})
 	return state, nil
@@ -632,135 +603,4 @@ func enabled(v any) bool {
 		}
 	}
 	return false
-}
-
-func modelConfig(raw json.RawMessage) (*float64, *float64, *int, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil, nil, nil, nil
-	}
-	var values map[string]json.RawMessage
-	if json.Unmarshal(raw, &values) != nil || values == nil {
-		return nil, nil, nil, ErrInvalid
-	}
-	var temperature, topP *float64
-	var topK *int
-	for k, v := range values {
-		switch k {
-		case "temperature":
-			if string(v) != "null" && json.Unmarshal(v, &temperature) != nil {
-				return nil, nil, nil, ErrInvalid
-			}
-		case "top_p":
-			if string(v) != "null" && json.Unmarshal(v, &topP) != nil {
-				return nil, nil, nil, ErrInvalid
-			}
-		case "top_k":
-			if string(v) != "null" && json.Unmarshal(v, &topK) != nil {
-				return nil, nil, nil, ErrInvalid
-			}
-		case "displayName", "contextWindowTokens", "supportsVision", "supportsVideoInput", "supportsAudioInput", "supportsThinking", "supportsToolCalls", "model_tools", "reasoning_efforts", "icon", "mediaApiType", "mediaRequestProfileId":
-		case "modelType":
-			var typ string
-			if json.Unmarshal(v, &typ) != nil || typ != "TEXT_GENERATION" {
-				return nil, nil, nil, ErrUnsupported
-			}
-		case "supportStream":
-			var value *bool
-			if json.Unmarshal(v, &value) != nil || (value != nil && !*value) {
-				return nil, nil, nil, ErrUnsupported
-			}
-		case "reasoning_effort", "thinking_level", "send_thinking_content", "thinking_passback":
-			if string(v) != "null" {
-				return nil, nil, nil, ErrUnsupported
-			}
-		case "enabled_model_tools":
-			var a []json.RawMessage
-			if json.Unmarshal(v, &a) != nil || len(a) > 0 {
-				return nil, nil, nil, ErrUnsupported
-			}
-		case "model_json":
-			var m map[string]json.RawMessage
-			if json.Unmarshal(v, &m) != nil || len(m) > 0 {
-				return nil, nil, nil, ErrUnsupported
-			}
-		default:
-			return nil, nil, nil, ErrUnsupported
-		}
-	}
-	return temperature, topP, topK, nil
-}
-
-func providerConfig(raw json.RawMessage, modelID string) (bool, int64, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return false, 0, nil
-	}
-	var values map[string]json.RawMessage
-	if json.Unmarshal(raw, &values) != nil || values == nil {
-		return false, 0, ErrInvalid
-	}
-	responses := false
-	var max int64
-	for k, v := range values {
-		switch k {
-		case "supportStream":
-			var enabled bool
-			if json.Unmarshal(v, &enabled) != nil || !enabled {
-				return false, 0, ErrUnsupported
-			}
-		case "responsesApi":
-			if json.Unmarshal(v, &responses) != nil {
-				return false, 0, ErrInvalid
-			}
-		case "maxTokens":
-			if json.Unmarshal(v, &max) != nil || max < 0 || max > 131072 {
-				return false, 0, ErrInvalid
-			}
-		case "modelIds":
-			if string(v) != "null" {
-				var ids []string
-				if json.Unmarshal(v, &ids) != nil || ids == nil {
-					return false, 0, ErrInvalid
-				}
-				if !slices.Contains(ids, modelID) {
-					return false, 0, ErrUnsupported
-				}
-			}
-		case "httpProxy", "socksProxy", "headers", "customEndpoints", "modelConfigs", "apiKeys", "oauthAccounts", "antigravityProjectIds", "geminiCliProjectIds":
-			var x any
-			if json.Unmarshal(v, &x) != nil {
-				return false, 0, ErrInvalid
-			}
-			switch x := x.(type) {
-			case nil:
-			case map[string]any:
-				if len(x) > 0 {
-					return false, 0, ErrUnsupported
-				}
-			case []any:
-				if len(x) > 0 {
-					return false, 0, ErrUnsupported
-				}
-			default:
-				return false, 0, ErrInvalid
-			}
-		case "multipleApiKeys":
-			var enabled bool
-			if json.Unmarshal(v, &enabled) != nil || enabled {
-				return false, 0, ErrUnsupported
-			}
-		case "customListModelsUrl", "codexClientVersion", "antigravityVersion", "antigravityChangelist":
-			var x *string
-			if json.Unmarshal(v, &x) != nil || (x != nil && *x != "") {
-				return false, 0, ErrUnsupported
-			}
-		case "anthropicPromptCache":
-			var x map[string]any
-			if json.Unmarshal(v, &x) != nil || len(x) > 0 {
-				return false, 0, ErrUnsupported
-			}
-		default:
-			return false, 0, ErrUnsupported
-		}
-	}
-	return responses, max, nil
 }

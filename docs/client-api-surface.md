@@ -177,6 +177,8 @@ The event's `conversation.messages` is illustrative here. In reality it contains
 | `session.list` | Stored owner-scoped chats and tombstones (persistent across restart) |
 | `session.close` | Release RAM runtime only, **not** history |
 | `session.delete` | Explicit durable chat deletion with tombstone and revision check |
+| `attachment.upload_chunk` | Upload one raw file chunk before opening a chat |
+| `tools.list` | Read the paired client's server tool catalog |
 | `tool.list` / `tool.call` | Discover/execute authorized tools |
 | `config.get` / `config.save` | Server-managed nonsecret YAML configuration |
 | `terminal.*` / `agent.*` | Optional native tools when enabled by server administrator |
@@ -275,13 +277,51 @@ each are sent in selection order as system messages, ahead of summary and chat
 history. Missing IDs, duplicates, empty text, and oversized instructions fail closed.
 Both stored and mobile-ephemeral runtimes support this explicit handoff; the server
 does not resolve IDs from a server-owned instruction catalog or persist the supplied
-instruction text in the conversation. Reasoning/tool histories and attachments are
-still rejected, not discarded. `chat_features.negotiation` version 1 describes
-adapter-specific supported parameters, history, modalities and bounds. Provider
-catalog key availability is non-secret; `available` is not a guarantee of upstream
-availability or acceptance of every model-specific setting.
+instruction text in the conversation. `chat_features.negotiation` version 2
+describes adapter-specific parameters, history, modalities, and bounds.
+Provider catalog key availability is non-secret and depends on upstream
+availability and acceptance of model-specific settings.
 
 `data.storage` from older v5 prototypes is ignored for interoperability, not used to choose server persistence. Clients should omit it in all new requests.
+
+### Optional file attachments and server tool catalog
+
+Use the authenticated v5 RPC envelope over HTTP or SSH for both operations.
+For attachments, check `chat_features.attachments` and read the version 1
+limits in `chat_features.negotiation.attachment_upload`. The server accepts up
+to 20 attachments per run, 8 MiB per file, and 16 MiB total for the new
+attachments. A provider request can include up to 32 MiB of attachments across
+the active history and new turn.
+
+Send `attachment.upload_chunk` without a `session_id`. Repeat the same
+`upload_id` (a UUID generated per file), `name`, `mime_type`, and `size_bytes`
+with each chunk. Start `offset` at zero and use the total decoded bytes as the
+next offset. Encode up to 256 KiB per chunk in `data_base64` using standard
+Base64. A successful reply returns `upload_id` and `received_bytes`. Retrying
+matching bytes at an accepted offset returns the current acknowledged offset.
+Staged uploads expire after 10 minutes without progress and are cleared on
+restart.
+
+A file is ready when `received_bytes` equals `size_bytes`. In `session.run`,
+send the ready UUIDs as `data.attachment_ids` in selection order. `content` may
+be empty when at least one file is attached. Supported media types are
+`text/plain`, `text/markdown`, and `text/csv` with UTF-8 encoding, and PNG and
+JPEG on models with `supportsVision: true`. The user message version contains a
+`server_attachments` array of opaque file references and display metadata.
+Preserve these references when editing a conversation if its files should
+remain available to future runs. Attached data is stored with the chat and
+reused in subsequent calls that include that history.
+
+Attachment RPC errors include `attachment_not_found`,
+`attachment_incomplete`, `attachment_offset_conflict`,
+`attachment_metadata_conflict`, `attachment_limit_exceeded`,
+`unsupported_attachment_format`, and `unsupported_attachment_model`.
+
+Send `tools.list` without a `session_id`. It returns
+`{"version":1,"tools":[{"id":"execute","name":"Execute","description":"…"}]}`
+for paired identities allowed to use the enabled terminal feature, and
+`{"version":1,"tools":[]}` when no tools are available. Listing tools does
+not start a shell. The existing `terminal.*` RPCs are used for execution.
 
 ## 5. Streaming, reconnect and permanent recovery
 
@@ -314,7 +354,7 @@ sequenceDiagram
 - A cursor belongs to one active in-memory session. Discard it after session close, expiry or daemon restart, reopen the session and recover its snapshot. Sequence numbers can be reused in a new session, so an old cursor is not guaranteed to produce `event_gap`.
 - Mobile-supplied provider/MCP credentials disappear after close, TTL expiry or server restart. Recovery can read the chat, but **new generation requires a new runtime handoff**.
 - Never blindly replay an uncertain model/tool call; the server stores request receipts and may return `request_already_recorded`. Exactly-once effects outside the server cannot be guaranteed across all failures.
-- Within the same active session, repeating a run with the same request ID and content returns the acknowledgement without starting another call; changing the content returns `request_already_recorded`. After reopening, a recorded request is rejected rather than executed again.
+- Within the same active session, repeating a run with the same request ID, content, and attachment order returns the acknowledgement without starting another call; changing the content or attachment order returns `request_already_recorded`. After reopening, a recorded request is rejected rather than executed again.
 - Frames remain limited to 4 MiB and whole-conversation RPCs to 3 MiB; chunked transfer supports up to 8 MiB as described above. Generation of conversations above 3 MiB remains unsupported.
 - Transport fallback stays within paired authorization groups: TCP ↔ SSH, WSS ↔ HTTPS.
 

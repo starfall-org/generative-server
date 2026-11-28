@@ -135,7 +135,7 @@ func (s *Store) Get(owner, id string) (Snapshot, error) {
 // Save publishes one complete snapshot after a revision compare-and-swap.
 // Replaying the most recent operation is accepted only when its contents match.
 func (s *Store) Save(id, clientID, opID string, expected uint64, conversation json.RawMessage) (Snapshot, error) {
-	return s.save(id, clientID, opID, expected, conversation, "", "", nil, nil)
+	return s.save(id, clientID, opID, expected, conversation, "", "", nil, nil, nil)
 }
 
 // SaveRun records the run ID in the server envelope, not in the mobile DTO.
@@ -143,7 +143,7 @@ func (s *Store) SaveRun(id, clientID, opID string, expected uint64, conversation
 	if !validID(runID) || (status != "started" && status != "completed" && status != "interrupted") {
 		return Snapshot{}, ErrInvalid
 	}
-	return s.save(id, clientID, opID, expected, conversation, runID, status, nil, nil)
+	return s.save(id, clientID, opID, expected, conversation, runID, status, nil, nil, nil)
 }
 
 // Reload publishes a validated hand-edited snapshot as a new revision only if
@@ -152,7 +152,7 @@ func (s *Store) Reload(id, owner, opID string, inspected Snapshot) (Snapshot, er
 	if inspected.OwnerID != owner || inspected.Revision == 0 {
 		return Snapshot{}, ErrInvalid
 	}
-	return s.save(id, owner, opID, inspected.Revision, inspected.Conversation, "", "", &inspected, nil)
+	return s.save(id, owner, opID, inspected.Revision, inspected.Conversation, "", "", &inspected, nil, nil)
 }
 
 // SaveCompared also rejects hand edits that retained the old revision.
@@ -160,7 +160,7 @@ func (s *Store) SaveCompared(id, owner, opID string, expected uint64, prior, con
 	if len(prior) == 0 {
 		return Snapshot{}, ErrInvalid
 	}
-	return s.save(id, owner, opID, expected, conversation, "", "", nil, prior)
+	return s.save(id, owner, opID, expected, conversation, "", "", nil, prior, nil)
 }
 
 // SaveRunCompared applies the same content check to durable job receipts.
@@ -168,10 +168,18 @@ func (s *Store) SaveRunCompared(id, owner, opID string, expected uint64, prior, 
 	if len(prior) == 0 || !validID(runID) || (status != "started" && status != "completed" && status != "interrupted") {
 		return Snapshot{}, ErrInvalid
 	}
-	return s.save(id, owner, opID, expected, conversation, runID, status, nil, prior)
+	return s.save(id, owner, opID, expected, conversation, runID, status, nil, prior, nil)
 }
 
-func (s *Store) save(id, clientID, opID string, expected uint64, conversation json.RawMessage, runID, status string, inspected *Snapshot, prior json.RawMessage) (Snapshot, error) {
+// StartRunWithAttachments publishes the new run only after its blobs are durable.
+func (s *Store) StartRunWithAttachments(id, owner, opID string, expected uint64, prior, conversation json.RawMessage, runID string, blobs map[string][]byte) (Snapshot, error) {
+	if len(prior) == 0 || !validID(runID) {
+		return Snapshot{}, ErrInvalid
+	}
+	return s.save(id, owner, opID, expected, conversation, runID, "started", nil, prior, blobs)
+}
+
+func (s *Store) save(id, clientID, opID string, expected uint64, conversation json.RawMessage, runID, status string, inspected *Snapshot, prior json.RawMessage, blobs map[string][]byte) (Snapshot, error) {
 	if !validID(clientID) || !validID(opID) || Validate(id, conversation) != nil {
 		return Snapshot{}, ErrInvalid
 	}
@@ -280,7 +288,12 @@ func (s *Store) save(id, clientID, opID string, expected uint64, conversation js
 	if err != nil {
 		return Snapshot{}, err
 	}
+	rollback, err := s.writeAttachments(clientID, id, blobs)
+	if err != nil {
+		return Snapshot{}, err
+	}
 	if err = os.Rename(name, filepath.Join(s.dir, filename(id))); err != nil {
+		rollback()
 		return Snapshot{}, err
 	}
 	d, err := os.Open(s.dir)
@@ -589,7 +602,7 @@ func (s *Store) delete(owner, id, opID string, expected uint64, prior json.RawMe
 	defer unlock()
 	if old, err := s.tombstone(id); err == nil {
 		if old.OwnerID == owner && old.OpID == opID && old.Revision == expected+1 {
-			return old, nil
+			return old, s.removeDeletedChat(owner, id)
 		}
 		return Tombstone{}, ErrConflict
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -646,16 +659,17 @@ func (s *Store) delete(owner, id, opID string, expected uint64, prior json.RawMe
 	if err != nil {
 		return Tombstone{}, err
 	}
-	if err = os.Remove(filepath.Join(s.dir, filename(id))); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return Tombstone{}, err
+	return tomb, s.removeDeletedChat(owner, id)
+}
+
+func (s *Store) removeDeletedChat(owner, id string) error {
+	if err := os.Remove(filepath.Join(s.dir, filename(id))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	d, err = os.Open(s.dir)
-	if err != nil {
-		return Tombstone{}, err
+	if err := os.RemoveAll(s.attachmentDir(owner, id)); err != nil {
+		return err
 	}
-	err = d.Sync()
-	d.Close()
-	return tomb, err
+	return syncDirs(s.dir)
 }
 
 // List returns authoritative snapshots and tombstones owned by this client.

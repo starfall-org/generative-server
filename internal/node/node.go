@@ -54,6 +54,7 @@ type Config struct {
 	LegacyPairing                 bool // explicit, temporary opt-in for old new-client enrollment
 	AllowPublicHTTP               bool
 	AllowLocalAPI                 bool
+	AllowProviderProxy            bool
 	EnableTerminal                bool
 	TerminalCWD                   string
 	EnableAgent                   bool
@@ -220,6 +221,7 @@ func New(c Config) (*Node, error) {
 	n := &Node{Config: c, webAuth: webAuth, Certificate: cert, Fingerprint: fp, tickets: make(map[[32]byte]time.Time), pins: make(map[[32]byte]time.Time), httpPairCodes: make(map[[32]byte]httpPairCode), pairs: make(map[string]pairEntry), attempts: make(map[string]*attempt), sessions: make(map[string]*Session), activeConnection: make(map[string]uint64)}
 	sessionsV5 := chatsession.New(chatstore.New(c.DataDir))
 	sessionsV5.AllowLocalAPI(c.AllowLocalAPI)
+	sessionsV5.AllowProviderProxy(c.AllowProviderProxy)
 	sessionsV5.SetStoredResolver(func(raw json.RawMessage) (json.RawMessage, error) { return storedruntime.Resolve(c.DataDir, raw) })
 	sessionsV5.SetStoredMCPResolver(func(raw, conversation json.RawMessage, server string) (json.RawMessage, error) {
 		return storedruntime.ResolveMCP(c.DataDir, raw, conversation, server)
@@ -231,9 +233,12 @@ func New(c Config) (*Node, error) {
 	n.webAuth.releaseWorkspace = func() { n.rpc.Revoke(webOwner) }
 	n.rpc.SetCatalog(catalog.New(c.DataDir))
 	n.rpc.SetProviderCatalog(func() (any, error) {
-		return storedruntime.ReadCatalogValidated(c.DataDir, chatsession.ValidateStoredRuntime)
+		return storedruntime.ReadCatalogValidated(c.DataDir, func(raw json.RawMessage) error {
+			return chatsession.ValidateStoredRuntimePolicy(raw, c.AllowLocalAPI, c.AllowProviderProxy)
+		})
 	})
 	n.rpc.SetNative(n.nativeRPC)
+	n.rpc.SetToolCatalog(n.toolCatalog)
 	n.rpc.SetIdentityRevoker(n.revokePair)
 	n.rpc.SetCapabilities(func() any { return n.capabilities() })
 	n.nativeReceipts = make(map[string]*nativeReceipt)

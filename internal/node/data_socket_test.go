@@ -19,7 +19,7 @@ import (
 )
 
 func TestDataSocketPairAndRPC(t *testing.T) {
-	n, err := New(Config{IdentityDir: t.TempDir(), DataDir: t.TempDir() + "/private-data"})
+	n, err := New(Config{IdentityDir: t.TempDir(), DataDir: t.TempDir() + "/private-data", EnableTerminal: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,6 +97,27 @@ func TestDataSocketPairAndRPC(t *testing.T) {
 	_ = response.Body.Close()
 	if err != nil || !reflect.DeepEqual(httpCapabilities, capabilities.Data) {
 		t.Fatalf("capabilities differ by transport: %v", err)
+	}
+	for _, test := range []struct {
+		request  rpc.Request
+		expected string
+	}{
+		{rpc.Request{ID: "tools", Op: "tools.list"}, `"id":"execute"`},
+		{rpc.Request{ID: "upload", Op: "attachment.upload_chunk", Data: json.RawMessage(
+			`{"upload_id":"00000000-0000-4000-8000-000000000001","name":"note.txt","mime_type":"text/plain","size_bytes":2,"offset":0,"data_base64":"aGk="}`,
+		)}, `"received_bytes":2`},
+	} {
+		if err = p.send(test.request); err != nil {
+			t.Fatal(err)
+		}
+		var reply rpc.Reply
+		if err = frameRead(conn, &reply); err != nil || !reply.OK || reply.ID != test.request.ID {
+			t.Fatalf("%s: %+v %+v %v", test.request.Op, reply, reply.Error, err)
+		}
+		payload, _ := json.Marshal(reply.Data)
+		if !strings.Contains(string(payload), test.expected) {
+			t.Fatalf("%s: %s", test.request.Op, payload)
+		}
 	}
 	open := rpc.Request{ID: "open", Op: "session.open", SessionID: "ssh", Data: json.RawMessage(`{"storage":"memory","conversation":{"id":"ssh","title":"t","created_at":1,"updated_at":2,"messages":[]}}`)}
 	if err = p.send(open); err != nil {

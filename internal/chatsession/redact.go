@@ -54,13 +54,14 @@ func runtimeSecrets(raw json.RawMessage) []string {
 				}
 				lower := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(k))
 				if str, ok := x.(string); ok {
-					sensitive := lower == "apikey" || lower == "accesstoken" || lower == "refreshtoken" || lower == "clientsecret" || lower == "oauthclientsecret" || lower == "password" || lower == "token" || lower == "encryptedcredential" || lower == "marker" || (parent == "headers") || (parent == "auth" && lower == "value") || (parent == "auth" && lower == "key" && (method == "platform_default" || method == "")) || (parent == "apikeys" && lower == "value") || (lower == "defaultvalue")
+					sensitive := lower == "apikey" || lower == "accesstoken" || lower == "refreshtoken" || lower == "clientsecret" || lower == "oauthclientsecret" || lower == "password" || lower == "token" || lower == "encryptedcredential" || lower == "marker" || (parent == "headers") || ((parent == "httpproxy" || parent == "socksproxy") && (lower == "username" || lower == "password")) || (parent == "auth" && lower == "value") || (parent == "auth" && lower == "key" && (method == "platform_default" || method == "other" || method == "")) || (parent == "apikeys" && lower == "value") || (lower == "defaultvalue")
 					if sensitive {
 						add(str)
 					}
-					if strings.HasPrefix(strings.ToLower(str), "https://") || strings.HasPrefix(strings.ToLower(str), "http://") {
+					if strings.HasPrefix(strings.ToLower(str), "https://") || strings.HasPrefix(strings.ToLower(str), "http://") || strings.HasPrefix(strings.ToLower(str), "socks5://") || strings.HasPrefix(strings.ToLower(str), "socks5h://") {
 						if u, err := url.Parse(str); err == nil {
 							if u.User != nil {
+								add(u.User.Username())
 								if password, ok := u.User.Password(); ok {
 									add(password)
 								}

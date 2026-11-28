@@ -6,8 +6,11 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // SafeHTTPClient pins each connection to a checked DNS result and disables
@@ -63,14 +66,15 @@ func ValidAuthKey(method, key string) bool {
 	if key == "" || len(key) > 128 {
 		return false
 	}
-	for _, r := range key {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_", r)) {
-			return false
-		}
+	if method == "custom_header" && !httpguts.ValidHeaderFieldName(key) {
+		return false
+	}
+	if method != "custom_header" && strings.ContainsAny(key, "\r\n\x00") {
+		return false
 	}
 	if method == "custom_header" {
 		switch strings.ToLower(key) {
-		case "host", "content-length", "transfer-encoding", "connection", "proxy-authorization", "proxy-authenticate", "trailer":
+		case "host", "content-length", "transfer-encoding", "connection", "proxy-authorization", "proxy-authenticate", "trailer", "upgrade", "te":
 			return false
 		}
 	}
@@ -80,18 +84,22 @@ func ValidAuthKey(method, key string) bool {
 type wireAuthTransport struct {
 	base               http.RoundTripper
 	method, key, value string
+	headers            map[string]string
 }
 
 func (t *wireAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	r := req.Clone(req.Context())
 	r.Header = req.Header.Clone()
+	if r.URL.Query().Get("key") == "unused" {
+		q := r.URL.Query()
+		q.Del("key")
+		r.URL.RawQuery = q.Encode()
+	}
 	r.Header.Del("Authorization")
 	r.Header.Del("X-Api-Key")
 	r.Header.Del("X-Goog-Api-Key")
-	u := *req.URL
-	r.URL = &u
 	q := r.URL.Query()
-	q.Del("key")
+
 	switch t.method {
 	case "bearer_token", "oauth":
 		r.Header.Set("Authorization", "Bearer "+t.value)
@@ -101,6 +109,9 @@ func (t *wireAuthTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		q.Set(t.key, t.value)
 	}
 	r.URL.RawQuery = q.Encode()
+	for k, v := range t.headers {
+		r.Header.Set(k, v)
+	}
 	return t.base.RoundTrip(r)
 }
 func WithWireAuth(client *http.Client, method, key, value string) *http.Client {
@@ -111,3 +122,84 @@ func WithWireAuth(client *http.Client, method, key, value string) *http.Client {
 	clone.Transport = &wireAuthTransport{base: client.Transport, method: method, key: key, value: value}
 	return &clone
 }
+
+// ProviderHTTPClient routes a generation request through the same guarded
+// transport in both runtime sources. Explicit proxies require operator opt-in:
+// an external proxy controls destination resolution, not our pinned dialer.
+func ProviderHTTPClient(s State, allowLocal, allowProxy bool) (*http.Client, error) {
+	client := SafeHTTPClient(allowLocal)
+	if s.Proxy != nil {
+		if !allowProxy {
+			field := "provider.config.httpProxy"
+			if strings.HasPrefix(s.Proxy.Scheme, "socks") {
+				field = "provider.config.socksProxy"
+			}
+			return nil, &ConfigurationError{"provider_proxy_requires_operator_opt_in", field}
+		}
+		client.Transport.(*http.Transport).Proxy = http.ProxyURL(s.Proxy)
+	}
+	client = WithWireAuth(client, s.WireAuthMethod, s.WireAuthKey, s.WireAuthValue)
+	client.Transport = &providerRouteTransport{base: client.Transport, headers: s.Headers, endpoint: s.Endpoint, platform: s.Provider.Platform, baseQuery: s.BaseQuery}
+	return client, nil
+}
+
+type providerRouteTransport struct {
+	base                          http.RoundTripper
+	headers                       map[string]string
+	endpoint, platform, baseQuery string
+}
+
+func (t *providerRouteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := req.Clone(req.Context())
+	r.Header = req.Header.Clone()
+	if t.baseQuery != "" {
+		q := r.URL.Query()
+		values, err := url.ParseQuery(t.baseQuery)
+		if err != nil {
+			return nil, errors.New("invalid provider query")
+		}
+		for k, vs := range values {
+			for _, v := range vs {
+				q.Add(k, v)
+			}
+		}
+		r.URL.RawQuery = q.Encode()
+	}
+	if t.endpoint != "" {
+		target := t.endpoint
+		if t.platform == "gemini" {
+			path := r.URL.Path
+			if i := strings.LastIndex(path, "/models/"); i >= 0 {
+				model, method, ok := strings.Cut(path[i+8:], ":")
+				if ok {
+					target = strings.ReplaceAll(strings.ReplaceAll(target, "{model}", url.PathEscape(model)), "{method}", url.PathEscape(method))
+				}
+			}
+		}
+		u, err := url.Parse(target)
+		if err != nil {
+			return nil, errors.New("invalid custom endpoint")
+		}
+		q := u.Query()
+		for k, vs := range r.URL.Query() {
+			for _, v := range vs {
+				q.Add(k, v)
+			}
+		}
+		u.RawQuery = q.Encode()
+		r.URL = u
+		r.Host = ""
+	}
+	// Android custom headers override the generated authorization headers.
+	if wire, ok := t.base.(*wireAuthTransport); ok {
+		copyWire := *wire
+		copyWire.headers = t.headers
+		return copyWire.RoundTrip(r)
+	}
+	for k, v := range t.headers {
+		r.Header.Set(k, v)
+	}
+	return t.base.RoundTrip(r)
+}
+
+func validProviderHeaderValue(value string) bool { return httpguts.ValidHeaderFieldValue(value) }

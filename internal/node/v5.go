@@ -205,6 +205,9 @@ func rpcHTTPError(w http.ResponseWriter, status int, code, message string) {
 }
 func (n *Node) capabilities() map[string]any {
 	operations := []string{"identity.revoke", "capabilities.get", "provider.catalog", "provider.import", "mcp.catalog", "mcp.import", "tool.list", "tool.call", "config.get", "config.save", "session.open", "session.open_chunked", "session.read_chunk", "session.upload.begin", "session.upload.chunk", "session.upload.commit", "session.upload.abort", "session.configure", "session.get", "session.save", "session.run", "session.cancel", "session.list", "session.delete", "session.events", "session.close"}
+	if n.rpc != nil {
+		operations = append(operations, "attachment.upload_chunk", "tools.list")
+	}
 	if n.Terminals != nil {
 		operations = append(operations, "terminal.create", "terminal.execute", "terminal.read", "terminal.close", "terminal.list")
 	}
@@ -215,42 +218,49 @@ func (n *Node) capabilities() map[string]any {
 	if info, err := os.Lstat(n.Config.DataSocket); DataSocketSupported() && err == nil && info.Mode()&os.ModeSocket != 0 {
 		transports = append(transports, "ssh_stdio")
 	}
-	return map[string]any{"protocol": 5, "transports": transports, "operations": operations, "native_terminal": n.Terminals != nil, "native_agent": n.Agents != nil,
-		"chat_features": map[string]any{
-			"version":                  1,
-			"provider_catalog":         "provider.catalog",
-			"list_snapshot_pagination": true,
-			"chunked_transfer":         map[string]any{"version": 1, "max_conversation_bytes": 8 << 20, "max_chunk_bytes": 256 << 10, "upload_expiry_seconds": 600, "restart_resumable": false},
-			"model_limits":             "unknown",
-			"runtime_sources":          []string{"stored", "mobile_ephemeral"},
-			"provider_adapters":        []string{"openai", "openai_responses", "anthropic", "google"},
-			"text_generation":          true, "streaming": true, "conversation_summary": true,
-			"attachments": false, "multimodal_input": false, "generation_tool_loop": false,
-			"reasoning_history": false, "selected_instructions": false, "runtime_instruction_handoff": true,
-			"conversation_max_bytes": 3 << 20, "workspace_scope": "paired_client", "ssh_event_delivery": "poll_default_explicit_after_push",
-			"negotiation": map[string]any{
-				"version": 1, "catalog_operation": "provider.catalog", "catalog_requires_authentication": true,
-				"modalities": map[string]any{"input": []string{"text"}, "output": []string{"text"}, "attachment_upload": false},
-				"history":    map[string]any{"summary": true, "reasoning": false, "tool_activity": false, "selected_instructions": "explicit_runtime_text"},
-				"generation": map[string]any{"streaming": true, "cancellation": true, "tool_loop": false, "max_history_messages": 256, "max_message_bytes": 512 << 10, "max_run_content_bytes": 64 << 10},
-				"parameters": map[string]any{
-					"max_tokens":  map[string]any{"min": 0, "max": 131072, "provider_limit": "unknown"},
-					"temperature": map[string]any{"min": 0, "max": 2}, "top_p": map[string]any{"min": 0, "max": 1}, "top_k": map[string]any{"min": 1, "max": 1000},
-				},
-				"adapters": map[string]any{
-					"openai":           map[string]any{"parameters": []string{"max_tokens", "temperature", "top_p"}},
-					"openai_responses": map[string]any{"parameters": []string{"max_tokens", "temperature", "top_p"}},
-					"anthropic":        map[string]any{"parameters": []string{"max_tokens"}},
-					"google":           map[string]any{"parameters": []string{"max_tokens", "temperature", "top_p", "top_k"}},
-				},
-				"stored_runtime": map[string]any{"requires_provider_and_model": true, "explicit_key_selection_when_configured": true, "credential_values_returned": false},
+	features := map[string]any{
+		"version":                  1,
+		"provider_catalog":         "provider.catalog",
+		"list_snapshot_pagination": true,
+		"chunked_transfer":         map[string]any{"version": 1, "max_conversation_bytes": 8 << 20, "max_chunk_bytes": 256 << 10, "upload_expiry_seconds": 600, "restart_resumable": false},
+		"model_limits":             "unknown",
+		"runtime_sources":          []string{"stored", "mobile_ephemeral"},
+		"provider_adapters":        []string{"openai", "openai_responses", "anthropic", "google"},
+		"text_generation":          true, "streaming": true, "conversation_summary": true,
+		"attachments": false, "multimodal_input": false, "generation_tool_loop": false,
+		"reasoning_history": false, "selected_instructions": false, "runtime_instruction_handoff": true,
+		"conversation_max_bytes": 3 << 20, "workspace_scope": "paired_client", "ssh_event_delivery": "poll_default_explicit_after_push",
+		"negotiation": map[string]any{
+			"version": 2, "catalog_operation": "provider.catalog", "catalog_requires_authentication": true,
+			"modalities": map[string]any{"input": []string{"text"}, "output": []string{"text"}, "attachment_upload": false},
+			"history":    map[string]any{"summary": true, "reasoning": false, "tool_activity": false, "selected_instructions": "explicit_runtime_text"},
+			"generation": map[string]any{"streaming": true, "cancellation": true, "tool_loop": false, "max_history_messages": 256, "max_message_bytes": 512 << 10, "max_run_content_bytes": 64 << 10},
+			"parameters": map[string]any{
+				"max_tokens":  map[string]any{"min": 0, "max": 2147483647, "provider_limit": "unknown"},
+				"temperature": map[string]any{"min": 0, "max": 2}, "top_p": map[string]any{"min": 0, "max": 1}, "top_k": map[string]any{"min": 1, "max": 2147483647},
 			},
+			"adapters": map[string]any{
+				"openai":           map[string]any{"parameters": []string{"max_tokens", "temperature", "top_p", "reasoning_effort"}, "custom_headers": true, "custom_endpoints": true, "model_json": "metadata", "non_streaming": true, "thinking_passback": true},
+				"openai_responses": map[string]any{"parameters": []string{"max_tokens", "temperature", "top_p", "reasoning_effort"}, "custom_headers": true, "custom_endpoints": true, "model_json": "metadata", "non_streaming": true},
+				"anthropic":        map[string]any{"parameters": []string{"max_tokens", "temperature", "top_p", "top_k", "reasoning_effort"}, "custom_headers": true, "custom_endpoints": true, "model_json": "metadata", "non_streaming": true},
+				"google":           map[string]any{"parameters": []string{"max_tokens", "temperature", "top_p", "top_k", "reasoning_effort"}, "custom_headers": true, "custom_endpoints": true, "model_json": "metadata", "non_streaming": true},
+			},
+			"proxy":          map[string]any{"http": n.Config.AllowProviderProxy, "socks5": n.Config.AllowProviderProxy, "requires_operator_opt_in": true},
+			"stored_runtime": map[string]any{"requires_provider_and_model": true, "explicit_key_selection_when_configured": true, "credential_values_returned": false},
 		},
 	}
+	if n.rpc != nil {
+		features["attachments"] = true
+		features["multimodal_input"] = true
+		negotiation := features["negotiation"].(map[string]any)
+		negotiation["attachment_upload"] = chatsession.AttachmentCapabilities()
+		negotiation["modalities"] = map[string]any{"input": []string{"text", "image"}, "output": []string{"text"}, "attachment_upload": true}
+	}
+	return map[string]any{"protocol": 5, "transports": transports, "operations": operations, "native_terminal": n.Terminals != nil, "native_agent": n.Agents != nil, "chat_features": features}
 }
 
 func webRPCAllowed(op string) bool {
-	return op != "identity.revoke" && !strings.HasPrefix(op, "terminal.") && !strings.HasPrefix(op, "agent.")
+	return op != "identity.revoke" && op != "attachment.upload_chunk" && !strings.HasPrefix(op, "terminal.") && !strings.HasPrefix(op, "agent.")
 }
 
 func webCapabilities(data map[string]any) {
@@ -265,7 +275,13 @@ func webCapabilities(data map[string]any) {
 	data["native_terminal"] = false
 	data["native_agent"] = false
 	data["transports"] = []string{"http"}
-	data["chat_features"].(map[string]any)["workspace_scope"] = "web_workspace"
+	features := data["chat_features"].(map[string]any)
+	features["workspace_scope"] = "web_workspace"
+	features["attachments"] = false
+	features["multimodal_input"] = false
+	negotiation := features["negotiation"].(map[string]any)
+	delete(negotiation, "attachment_upload")
+	negotiation["modalities"] = map[string]any{"input": []string{"text"}, "output": []string{"text"}, "attachment_upload": false}
 }
 
 // readRPCBody applies the same size limit and error mapping to HTTP RPC inputs.
@@ -490,17 +506,17 @@ func (n *Node) rpcHTTP(principal, confirm func(*http.Request) string) http.Handl
 		status := 200
 		if !reply.OK {
 			switch reply.Error.Code {
-			case "not_found":
+			case "not_found", "attachment_not_found":
 				status = 404
-			case "revision_conflict", "session_busy", "event_gap", "request_already_recorded", "session_deleted":
+			case "revision_conflict", "session_busy", "event_gap", "request_already_recorded", "session_deleted", "attachment_incomplete", "attachment_offset_conflict", "attachment_metadata_conflict":
 				status = 409
-			case "invalid_request", "missing_runtime_config":
+			case "invalid_request", "missing_runtime_config", "unsupported_attachment_format", "unsupported_attachment_model":
 				status = 400
 			case "unauthorized", "auth_required":
 				status = 401
 			case "permission_denied", "forbidden", "secret_leak_blocked":
 				status = 403
-			case "resource_exhausted":
+			case "resource_exhausted", "attachment_limit_exceeded":
 				status = 429
 			case "internal_error":
 				status = 500

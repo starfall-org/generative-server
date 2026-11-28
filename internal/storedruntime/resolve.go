@@ -32,10 +32,11 @@ func Resolve(dir string, raw json.RawMessage) (json.RawMessage, error) {
 		return nil, err
 	}
 	type providerRecord struct {
-		ID      string `yaml:"id"`
-		Type    string `yaml:"type"`
-		BaseURL string `yaml:"baseUrl"`
-		Auth    struct {
+		ConnectionRef string `yaml:"connection_ref"`
+		ID            string `yaml:"id"`
+		Type          string `yaml:"type"`
+		BaseURL       string `yaml:"baseUrl"`
+		Auth          struct {
 			Method        string `yaml:"method"`
 			CredentialRef string `yaml:"credential_ref"`
 			ParameterName string `yaml:"parameter_name"`
@@ -103,11 +104,48 @@ func Resolve(dir string, raw json.RawMessage) (json.RawMessage, error) {
 	if config == nil {
 		config = map[string]any{}
 	}
+	baseURL := p.BaseURL
+	if p.ConnectionRef != "" {
+		data, e := providerSecret(dir, p.ID, p.ConnectionRef)
+		if e != nil {
+			return nil, e
+		}
+		var private map[string]any
+		dec := json.NewDecoder(strings.NewReader(string(data)))
+		dec.UseNumber()
+		if dec.Decode(&private) != nil {
+			return nil, ErrAuth
+		}
+		for _, field := range []string{"headers", "httpProxy", "socksProxy", "customEndpoints", "customListModelsUrl"} {
+			if value, ok := private[field]; ok {
+				config[field] = value
+			}
+		}
+		if value, ok := private["baseUrl"].(string); ok {
+			baseURL = value
+		}
+		if all, ok := private["modelJSON"].(map[string]any); ok {
+			if value, ok := all[request.ModelID]; ok {
+				if model.ModelConfigs == nil {
+					model.ModelConfigs = map[string]any{}
+				}
+				m, _ := model.ModelConfigs[request.ModelID].(map[string]any)
+				if m == nil {
+					m = map[string]any{}
+				}
+				m["model_json"] = value
+				model.ModelConfigs[request.ModelID] = m
+			}
+		}
+	}
 	ref := p.Auth.CredentialRef
 	if multiple, ok := config["multipleApiKeys"].(bool); ok && multiple && request.KeyID == "" {
 		return nil, ErrAuth
 	}
 	if request.KeyID != "" {
+		if multiple, _ := config["multipleApiKeys"].(bool); !multiple {
+			return nil, ErrAuth
+		}
 		found := false
 		entries, ok := config["apiKeys"].([]any)
 		if !ok {
@@ -129,19 +167,9 @@ func Resolve(dir string, raw json.RawMessage) (json.RawMessage, error) {
 		}
 	}
 	if p.Auth.Method != "none" {
-		prefix := "provider/" + request.ProviderID + "/"
-		if !strings.HasPrefix(ref, prefix) || len(ref) == len(prefix) {
-			return nil, ErrAuth
-		}
-		keyID := strings.TrimPrefix(ref, prefix)
-		store, err := secrets.OpenReadOnly(dir)
+		value, err := providerSecret(dir, request.ProviderID, ref)
 		if err != nil {
-			return nil, ErrAuth
-		}
-		value, err := store.Get("provider", request.ProviderID, keyID)
-		closeErr := store.Close()
-		if err != nil || closeErr != nil || len(value) == 0 {
-			return nil, ErrAuth
+			return nil, err
 		}
 		auth["value"] = string(value)
 	}
@@ -154,7 +182,7 @@ func Resolve(dir string, raw json.RawMessage) (json.RawMessage, error) {
 	} else {
 		config["modelIds"] = nil
 	}
-	provider := map[string]any{"id": p.ID, "type": p.Type, "baseUrl": p.BaseURL, "modelId": request.ModelID, "auth": auth, "config": config}
+	provider := map[string]any{"id": p.ID, "type": p.Type, "baseUrl": baseURL, "modelId": request.ModelID, "auth": auth, "config": config}
 	if m, ok := model.ModelConfigs[request.ModelID]; ok {
 		provider["modelConfig"] = m
 	}
@@ -163,4 +191,21 @@ func Resolve(dir string, raw json.RawMessage) (json.RawMessage, error) {
 		return nil, ErrUnsupported
 	}
 	return encoded, nil
+}
+
+func providerSecret(dir, id, ref string) ([]byte, error) {
+	prefix := "provider/" + id + "/"
+	if !strings.HasPrefix(ref, prefix) || len(ref) == len(prefix) {
+		return nil, ErrAuth
+	}
+	store, err := secrets.OpenReadOnly(dir)
+	if err != nil {
+		return nil, ErrAuth
+	}
+	value, err := store.Get("provider", id, strings.TrimPrefix(ref, prefix))
+	closeErr := store.Close()
+	if err != nil || closeErr != nil || len(value) == 0 {
+		return nil, ErrAuth
+	}
+	return value, nil
 }

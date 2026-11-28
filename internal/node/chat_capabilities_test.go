@@ -27,7 +27,7 @@ func TestChatCapabilitiesDescribeCurrentLimits(t *testing.T) {
 func TestNegotiatedAdaptersAndConstraints(t *testing.T) {
 	features := (&Node{}).capabilities()["chat_features"].(map[string]any)
 	n := features["negotiation"].(map[string]any)
-	if n["version"] != 1 || n["catalog_requires_authentication"] != true {
+	if n["version"] != 2 || n["catalog_requires_authentication"] != true {
 		t.Fatal(n)
 	}
 	modalities := n["modalities"].(map[string]any)

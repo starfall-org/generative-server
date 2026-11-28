@@ -1,0 +1,48 @@
+{
+    "id": "kotlin-provider",
+    "name": "Kotlin Gateway",
+    "type": "openai",
+    "baseUrl": "https://example.invalid/v1/chat/completions",
+    "config": {
+        "headers": {
+            "X-Private": "private-header-fixture"
+        },
+        "customEndpoints": {
+            "chat": "https://example.invalid/custom?tenant=private-query-fixture"
+        },
+        "modelConfigs": {
+            "model-one": {
+                "temperature": 0.7,
+                "top_p": 0.9,
+                "displayName": "Model One",
+                "reasoning_effort": "high",
+                "model_json": {
+                    "id": "model-one",
+                    "context_length": 128000,
+                    "metadata": {
+                        "description": "Discovered model"
+                    }
+                }
+            },
+            "model-two": {
+                "supportStream": false
+            }
+        },
+        "modelIds": [
+            "model-one",
+            "model-two"
+        ],
+        "multipleApiKeys": true,
+        "apiKeys": [
+            {
+                "id": "first",
+                "value": "private-first-fixture"
+            },
+            {
+                "id": "second",
+                "label": "Backup",
+                "value": "private-second-fixture"
+            }
+        ]
+    }
+}

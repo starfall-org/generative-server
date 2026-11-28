@@ -3,6 +3,8 @@ package node
 import (
 	"errors"
 
+	"github.com/starfall-org/generative-server/internal/rpc"
+
 	"github.com/starfall-org/generative-server/internal/terminal"
 )
 
@@ -11,6 +13,8 @@ type BuiltinTool struct {
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"input_schema"`
 	Enabled     bool           `json:"enabled"`
+	catalogID   string
+	displayName string
 }
 
 func (n *Node) builtinTools() []BuiltinTool {
@@ -18,7 +22,7 @@ func (n *Node) builtinTools() []BuiltinTool {
 	return []BuiltinTool{
 		{Name: "terminal_create", Description: "Open a new interactive terminal session on the self-hosted server.", Enabled: enabled,
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"rows": map[string]any{"type": "integer", "minimum": 10, "maximum": 200}, "cols": map[string]any{"type": "integer", "minimum": 20, "maximum": 400}}}},
-		{Name: "terminal_execute", Description: "Send a shell command or multiline snippet to a terminal. It continues after the client disconnects.", Enabled: enabled,
+		{Name: "terminal_execute", catalogID: "execute", displayName: "Execute", Description: "Send a shell command or multiline snippet to a terminal. It continues after the client disconnects.", Enabled: enabled,
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"terminal_id": map[string]any{"type": "string"}, "command": map[string]any{"type": "string"}, "wait_ms": map[string]any{"type": "integer", "minimum": 0, "maximum": 3000}}, "required": []string{"terminal_id", "command"}}},
 		{Name: "terminal_read", Description: "Read pending terminal stdout/stderr/PTY bytes using a bounded byte offset.", Enabled: enabled,
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"terminal_id": map[string]any{"type": "string"}, "offset": map[string]any{"type": "integer", "minimum": 0}, "wait_ms": map[string]any{"type": "integer", "minimum": 0, "maximum": 3000}}, "required": []string{"terminal_id"}}},
@@ -28,6 +32,22 @@ func (n *Node) builtinTools() []BuiltinTool {
 			InputSchema: map[string]any{"type": "object"}},
 	}
 }
+
+// toolCatalog applies the same paired-client and terminal enablement checks
+// as the native terminal RPC.
+func (n *Node) toolCatalog(owner string) []rpc.Tool {
+	if !n.paired(owner) {
+		return nil
+	}
+	var list []rpc.Tool
+	for _, tool := range n.builtinTools() {
+		if tool.Enabled && tool.catalogID != "" {
+			list = append(list, rpc.Tool{ID: tool.catalogID, Name: tool.displayName, Description: tool.Description})
+		}
+	}
+	return list
+}
+
 func (n *Node) terminalAction(msg Message) (any, error) {
 	mgr := n.Terminals
 	if mgr == nil {

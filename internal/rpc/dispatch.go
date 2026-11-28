@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/starfall-org/generative-server/internal/catalog"
+	"github.com/starfall-org/generative-server/internal/execution"
 
 	"github.com/starfall-org/generative-server/internal/chatsession"
 	"github.com/starfall-org/generative-server/internal/chatstore"
@@ -23,6 +24,7 @@ type Error struct {
 	Code      string `json:"code"`
 	Message   string `json:"message"`
 	Retryable bool   `json:"retryable"`
+	Field     string `json:"field,omitempty"`
 }
 type Reply struct {
 	ID    string `json:"id"`
@@ -37,6 +39,7 @@ type Dispatcher struct {
 	capabilities    func() any
 	providerCatalog func() (any, error)
 	revokeIdentity  func(string) error
+	toolCatalog     func(string) []Tool
 }
 
 func New(s *chatsession.Manager) *Dispatcher                         { return &Dispatcher{sessions: s} }
@@ -45,6 +48,15 @@ func (d *Dispatcher) SetNative(handler func(string, Request) Reply)  { d.native 
 func (d *Dispatcher) SetProviderCatalog(handler func() (any, error)) { d.providerCatalog = handler }
 func (d *Dispatcher) SetCapabilities(handler func() any)             { d.capabilities = handler }
 func (d *Dispatcher) SetIdentityRevoker(handler func(string) error)  { d.revokeIdentity = handler }
+
+type Tool struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+func (d *Dispatcher) SetToolCatalog(list func(string) []Tool) { d.toolCatalog = list }
+
 func failure(id, code, message string) Reply {
 	return Reply{ID: id, Error: &Error{Code: code, Message: message}}
 }
@@ -86,6 +98,31 @@ func (d *Dispatcher) Dispatch(owner string, r Request) Reply {
 			return failure(r.ID, "unsupported_feature", "Catalog unavailable")
 		}
 		result, err = d.providerCatalog()
+	case "attachment.upload_chunk":
+		if d.sessions == nil {
+			return failure(r.ID, "unsupported_feature", "Attachment upload unavailable")
+		}
+		var chunk chatsession.AttachmentChunk
+		if r.SessionID != "" || !decode(r.Data, &chunk) {
+			return failure(r.ID, "invalid_request", "Invalid attachment upload")
+		}
+		var received int
+		received, err = d.sessions.UploadAttachment(owner, chunk)
+		if err == nil {
+			result = map[string]any{"upload_id": chunk.UploadID, "received_bytes": received}
+		}
+	case "tools.list":
+		if d.toolCatalog == nil {
+			return failure(r.ID, "unsupported_feature", "Tool catalog unavailable")
+		}
+		if r.SessionID != "" {
+			return failure(r.ID, "invalid_request", "Tool catalog takes no session")
+		}
+		list := d.toolCatalog(owner)
+		if list == nil {
+			list = []Tool{}
+		}
+		result = map[string]any{"version": 1, "tools": list}
 	case "tool.list":
 		var in struct {
 			ServerID string `json:"server_id"`
@@ -306,8 +343,9 @@ func (d *Dispatcher) Dispatch(owner string, r Request) Reply {
 		result, err = d.sessions.Save(owner, r.SessionID, in.IdempotencyKey, *in.ExpectedRevision, in.Conversation)
 	case "session.run":
 		var in struct {
-			RequestID string `json:"request_id"`
-			Content   string `json:"content"`
+			RequestID     string   `json:"request_id"`
+			Content       string   `json:"content"`
+			AttachmentIDs []string `json:"attachment_ids"`
 		}
 		if !decode(r.Data, &in) {
 			return failure(r.ID, "invalid_request", "Invalid run data")
@@ -315,7 +353,7 @@ func (d *Dispatcher) Dispatch(owner string, r Request) Reply {
 		if in.RequestID == "" {
 			in.RequestID = r.ID
 		}
-		err = d.sessions.Run(owner, r.SessionID, in.RequestID, in.Content)
+		err = d.sessions.Run(owner, r.SessionID, in.RequestID, in.Content, in.AttachmentIDs...)
 		if err == nil {
 			result = map[string]string{"request_id": in.RequestID}
 		}
@@ -397,7 +435,25 @@ func (d *Dispatcher) Dispatch(owner string, r Request) Reply {
 		return failure(r.ID, "unsupported_feature", "Operation not implemented")
 	}
 	if err != nil {
+		var configErr *execution.ConfigurationError
+		if errors.As(err, &configErr) {
+			return Reply{ID: r.ID, Error: &Error{Code: configErr.Code, Message: configErr.Error(), Field: configErr.Field}}
+		}
 		switch {
+		case errors.Is(err, chatsession.ErrAttachmentMissing):
+			return failure(r.ID, "attachment_not_found", "Attachment not found")
+		case errors.Is(err, chatsession.ErrAttachmentIncomplete):
+			return failure(r.ID, "attachment_incomplete", "Attachment upload is incomplete")
+		case errors.Is(err, chatsession.ErrAttachmentOffset):
+			return failure(r.ID, "attachment_offset_conflict", "Attachment offset or chunk conflicts with upload")
+		case errors.Is(err, chatsession.ErrAttachmentMetadata):
+			return failure(r.ID, "attachment_metadata_conflict", "Attachment metadata conflicts with upload")
+		case errors.Is(err, chatsession.ErrAttachmentLimit):
+			return failure(r.ID, "attachment_limit_exceeded", "Attachment limit exceeded")
+		case errors.Is(err, execution.ErrAttachmentFormat):
+			return failure(r.ID, "unsupported_attachment_format", "Attachment format is not supported")
+		case errors.Is(err, execution.ErrAttachmentModel):
+			return failure(r.ID, "unsupported_attachment_model", "Selected model does not support image input")
 		case errors.Is(err, chatsession.ErrSecretLeak):
 			return failure(r.ID, "secret_leak_blocked", "Tool output contained runtime credentials")
 		case errors.Is(err, chatsession.ErrDenied):

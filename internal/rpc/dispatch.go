@@ -429,7 +429,7 @@ func (d *Dispatcher) Dispatch(owner string, r Request) Reply {
 			result = map[string]string{"session_id": r.SessionID}
 		}
 	default:
-		if d.native != nil && (strings.HasPrefix(r.Op, "terminal.") || strings.HasPrefix(r.Op, "agent.")) {
+		if d.native != nil && (r.Op == "workspace.list" || strings.HasPrefix(r.Op, "terminal.") || strings.HasPrefix(r.Op, "agent.")) {
 			return d.native(owner, r)
 		}
 		return failure(r.ID, "unsupported_feature", "Operation not implemented")

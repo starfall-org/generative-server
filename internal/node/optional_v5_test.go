@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/starfall-org/generative-server/internal/rpc"
+	"github.com/starfall-org/generative-server/internal/terminal"
 )
 
 func TestV5OptionalOperationsHTTP(t *testing.T) {
@@ -20,7 +23,12 @@ func TestV5OptionalOperationsHTTP(t *testing.T) {
 			name = "terminal_enabled"
 		}
 		t.Run(name, func(t *testing.T) {
-			n, err := New(Config{IdentityDir: t.TempDir(), DataDir: t.TempDir() + "/data", EnableTerminal: enabled})
+			browseDir := t.TempDir()
+			project := filepath.Join(browseDir, "project")
+			if err := os.Mkdir(project, 0700); err != nil {
+				t.Fatal(err)
+			}
+			n, err := New(Config{IdentityDir: t.TempDir(), DataDir: t.TempDir() + "/data", EnableTerminal: enabled, TerminalCWD: browseDir})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -68,8 +76,12 @@ func TestV5OptionalOperationsHTTP(t *testing.T) {
 				return token
 			}
 			list := rpc.Request{ID: "list", Op: "tools.list"}
+			workspaces := rpc.Request{ID: "workspaces", Op: "workspace.list"}
 			if reply := call("", list); reply.Error == nil || reply.Error.Code != "unauthorized" {
 				t.Fatalf("anonymous tool catalog: %+v", reply)
+			}
+			if reply := call("", workspaces); reply.Error == nil || reply.Error.Code != "unauthorized" {
+				t.Fatalf("anonymous workspace listing: %+v", reply)
 			}
 
 			token := pair()
@@ -91,6 +103,7 @@ func TestV5OptionalOperationsHTTP(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !slices.Contains(caps.Operations, list.Op) || !slices.Contains(caps.Operations, "attachment.upload_chunk") ||
+				slices.Contains(caps.Operations, workspaces.Op) != enabled ||
 				!caps.Features.Attachments || !reflect.DeepEqual(caps.Features.Negotiation.Upload, map[string]int{
 				"version": 1, "max_files": 20, "max_file_bytes": 8 << 20, "max_total_bytes": 16 << 20,
 			}) {
@@ -111,6 +124,26 @@ func TestV5OptionalOperationsHTTP(t *testing.T) {
 				}
 			} else if len(catalog.Tools) != 0 {
 				t.Fatalf("disabled tool catalog: %s", b)
+			}
+			reply = call(token, workspaces)
+			if enabled {
+				raw, _ := json.Marshal(reply.Data)
+				var page terminal.WorkspacePage
+				want := terminal.Workspace{Name: "project", PWD: project}
+				if !reply.OK || json.Unmarshal(raw, &page) != nil || page.PWD != browseDir ||
+					!slices.Equal(page.Workspaces, []terminal.Workspace{want}) {
+					t.Fatalf("workspace listing: %+v", reply)
+				}
+				data, _ := json.Marshal(map[string]string{"pwd": project})
+				reply = call(token, rpc.Request{ID: "create", Op: "terminal.create", Data: data})
+				raw, _ = json.Marshal(reply.Data)
+				var created terminal.Descriptor
+				if !reply.OK || json.Unmarshal(raw, &created) != nil || created.ID == "" ||
+					created.PWD != project || created.Workspace == nil || *created.Workspace != want {
+					t.Fatalf("workspace terminal: %+v", reply)
+				}
+			} else if reply.Error == nil || reply.Error.Code != "forbidden" {
+				t.Fatalf("disabled workspace listing: %+v", reply)
 			}
 
 			const uploadID = "00000000-0000-4000-8000-000000000012"

@@ -317,32 +317,38 @@ The model SDK adapters currently support **text streaming only**; model tool cal
 
 | Tool | What it does |
 | --- | --- |
-| `terminal_create` | Start a new interactive terminal process; returns an unguessable `terminal_id` |
+| `workspace_list` | List child directories as workspaces with their names and absolute paths (`pwd`) |
+| `terminal_create` | Open an interactive terminal in a selected workspace or the server user's home directory; returns an unguessable `terminal_id` |
 | `terminal_execute` | Write a shell command to the terminal's stdin; returns the first bounded output chunk |
 | `terminal_read` | Read captured PTY output by byte offset, with optional long polling |
 | `terminal_close` | Kill the shell/process group and free the in-memory buffers |
 | `terminal_list` | List terminals currently running on this personal server |
 | `tools_list` | Discover built-in tool schemas and whether terminal execution is enabled |
 
-**Terminal execution is disabled by default** because it grants arbitrary OS command execution with the permissions of the `generative` process. On a machine you control, use a dedicated **unprivileged OS account** and working directory:
+**Terminal execution is disabled by default** because it grants arbitrary OS command execution with the permissions of the `generative` process. On a machine you control, use a dedicated **unprivileged OS account**:
 
 ```bash
-./generative serve --enable-terminal --terminal-cwd /srv/generative-work
+./generative serve --enable-terminal
 ```
 
 Then, using a paired Python test client:
 
 ```bash
 python3 testclient/client.py terminal tools --state client-state.json
+python3 testclient/client.py terminal workspaces --state client-state.json
 python3 testclient/client.py terminal create --state client-state.json
 # Copy the terminal_id from the JSON response:
-python3 testclient/client.py terminal execute --state client-state.json \\
-  --terminal-id YOUR_TERMINAL_ID --command "pwd; ls -la"
-python3 testclient/client.py terminal read --state client-state.json \\
+python3 testclient/client.py terminal execute --state client-state.json \
+  --terminal-id YOUR_TERMINAL_ID --command pwd
+python3 testclient/client.py terminal read --state client-state.json \
   --terminal-id YOUR_TERMINAL_ID --offset 0 --wait-ms 300
-python3 testclient/client.py terminal close --state client-state.json \\
+python3 testclient/client.py terminal close --state client-state.json \
   --terminal-id YOUR_TERMINAL_ID
 ```
+
+With no workspace selected, a new terminal starts in the server user's `$HOME`. Pass `--pwd /absolute/directory` to `terminal create` to select a workspace, or to `terminal workspaces` to browse its child directories. Each workspace has the directory's basename as `name` and the absolute path as `pwd`. For more results, pass the returned `next_after` as `--after` and keep the same directory. The server flag `--terminal-cwd` sets the starting directory for workspace browsing.
+
+Terminal creation and listing report the initial `pwd` and the selected `workspace` (or `null`). Execute sends commands to the interactive shell, where a later `cd` changes the working directory for subsequent commands.
 
 The read/execute responses provide `text` plus `data_base64` (the original bytes), `offset`, `next_offset`, `truncated`, `running` and, after process exit, `exit_code`. Use the returned `next_offset` on the next read; no need to resend previous bytes. A `truncated:true` response means earlier output exceeded the bounded buffer.
 
@@ -417,7 +423,8 @@ Additional messages:
 | `mcp_list {session_id, request_id, mcp_server}` | `start_ack`, then `mcp_tools` event | List available MCP tools with official SDK |
 | `mcp_call {session_id, request_id, mcp_server, mcp_tool, arguments}` | `start_ack`, then `mcp_result` event | Explicitly call authorized MCP tool |
 | `tools_list` | `tools_list {tools}` | Get built-in tool names, JSON schemas and enablement |
-| `terminal_create {rows, cols}` | `terminal_created {terminal_id}` | Create PTY, only if the server enables terminal execution |
+| `workspace_list {pwd, after}` | `workspace_list {pwd, workspaces, next_after?}` | Browse workspaces by absolute path |
+| `terminal_create {rows, cols, pwd}` | `terminal_created {terminal_id, pwd, workspace}` | Create a terminal using an optional workspace path |
 | `terminal_execute {terminal_id, command, wait_ms}` | `terminal_executed` | Execute a command; return bounded PTY output |
 | `terminal_read {terminal_id, offset, max_bytes, wait_ms}` | `terminal_output` | Read terminal buffer incrementally |
 | `terminal_list` | `terminal_list {terminals}` | Discover all active terminals on the personal server |

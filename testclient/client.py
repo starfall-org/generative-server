@@ -515,6 +515,7 @@ def run_remote(
 def terminal_request(auth: dict[str, Any], action: str, **values: Any) -> dict[str, Any]:
     """Call a built-in terminal tool; each request can use a new authenticated connection."""
     mapping = {
+        "workspaces": "workspace_list",
         "create": "terminal_create",
         "execute": "terminal_execute",
         "read": "terminal_read",
@@ -563,9 +564,11 @@ def main() -> None:
     work.add_argument("--mcp-tool", default="")
     work.add_argument("--arguments-file", type=Path)
     work.add_argument("--timeout", type=int, default=120)
-    term = subs.add_parser("terminal", help="Create/execute/read/close an authenticated remote terminal")
-    term.add_argument("action", choices=("create", "execute", "read", "close", "list", "tools"))
+    term = subs.add_parser("terminal", help="Browse workspaces and use an authenticated remote terminal")
+    term.add_argument("action", choices=("workspaces", "create", "execute", "read", "close", "list", "tools"))
     term.add_argument("--state", type=Path, default=Path("testclient-state.json"))
+    term.add_argument("--pwd", help="Absolute remote directory to browse or select when creating a terminal")
+    term.add_argument("--after", help="Next page cursor from workspace browsing")
     term.add_argument("--terminal-id")
     term.add_argument("--command", dest="shell_command")
     term.add_argument("--offset", type=int, default=0)
@@ -602,6 +605,14 @@ def main() -> None:
         values = {}
         if args.action == "create":
             values = {"rows": args.rows, "cols": args.cols}
+        if args.pwd is not None:
+            if args.action not in ("workspaces", "create"):
+                parser.error("--pwd is only supported for workspaces and create")
+            values["pwd"] = args.pwd
+        if args.after is not None:
+            if args.action != "workspaces":
+                parser.error("--after is only supported for workspaces")
+            values["after"] = args.after
         if args.action in ("execute", "read", "close"):
             if not args.terminal_id:
                 parser.error("terminal ID is required for execute/read/close")

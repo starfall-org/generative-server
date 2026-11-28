@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -140,6 +141,38 @@ class TerminalIntegration(unittest.TestCase):
             self.assertEqual(reply["type"], "error")
             self.assertIn("auth required", reply["message"])
 
+    def test_06_workspace_pwd_and_default_home(self):
+        browse_dir = self.root / "terminal-workdir"
+        workspace = browse_dir / "project 'name'"
+        workspace.mkdir()
+        (workspace / "child").mkdir()
+        regular_file = browse_dir / "regular-file"
+        regular_file.touch()
+
+        page = self.call("workspaces")
+        self.assertEqual(page["pwd"], str(browse_dir))
+        self.assertEqual(page["workspaces"], [{"name": workspace.name, "pwd": str(workspace)}])
+        children = self.call("workspaces", pwd=str(workspace))
+        self.assertEqual(children["workspaces"], [{"name": "child", "pwd": str(workspace / "child")}])
+        for invalid in ("relative", str(regular_file), str(browse_dir / "missing")):
+            with self.assertRaises(RuntimeError):
+                self.call("create", pwd=invalid)
+
+        for selection, pwd in (({}, os.path.expanduser("~")), ({"pwd": str(workspace)}, str(workspace))):
+            with self.subTest(selection=selection):
+                created = self.call("create", **selection)
+                tid = created["terminal_id"]
+                try:
+                    self.assertEqual(created["pwd"], pwd)
+                    selected = page["workspaces"][0] if selection else None
+                    self.assertEqual(created["workspace"], selected)
+                    listed = next(item for item in self.call("list")["terminals"] if item["terminal_id"] == tid)
+                    self.assertEqual(listed["workspace"], selected)
+                    self.call("execute", terminal_id=tid, command="pwd")
+                    self.wait_for(tid, 0, pwd + "\r\n")
+                finally:
+                    self.call("close", terminal_id=tid)
+
     def test_99_server_restart_destroys_terminal_runtime(self):
         tid=self.call("create")["terminal_id"]
         self.call("execute",terminal_id=tid,command="sleep 30",wait_ms=0)
@@ -162,6 +195,8 @@ class DisabledTerminalIntegration(unittest.TestCase):
                 self.assertTrue(all(not t["enabled"] for t in tools["tools"]))
                 with self.assertRaises(RuntimeError):
                     client.terminal_request(state,"create")
+                with self.assertRaises(RuntimeError):
+                    client.terminal_request(state, "workspaces")
             finally:
                 runner.stop()
 

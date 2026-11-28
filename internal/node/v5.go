@@ -209,7 +209,7 @@ func (n *Node) capabilities() map[string]any {
 		operations = append(operations, "attachment.upload_chunk", "tools.list")
 	}
 	if n.Terminals != nil {
-		operations = append(operations, "terminal.create", "terminal.execute", "terminal.read", "terminal.close", "terminal.list")
+		operations = append(operations, "workspace.list", "terminal.create", "terminal.execute", "terminal.read", "terminal.close", "terminal.list")
 	}
 	if n.Agents != nil {
 		operations = append(operations, "agent.open", "agent.send", "agent.steer", "agent.respond", "agent.interrupt", "agent.events", "agent.status", "agent.list", "agent.close")
@@ -260,7 +260,7 @@ func (n *Node) capabilities() map[string]any {
 }
 
 func webRPCAllowed(op string) bool {
-	return op != "identity.revoke" && op != "attachment.upload_chunk" && !strings.HasPrefix(op, "terminal.") && !strings.HasPrefix(op, "agent.")
+	return op != "identity.revoke" && op != "attachment.upload_chunk" && op != "workspace.list" && !strings.HasPrefix(op, "terminal.") && !strings.HasPrefix(op, "agent.")
 }
 
 func webCapabilities(data map[string]any) {

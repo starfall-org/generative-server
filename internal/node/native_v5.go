@@ -18,7 +18,8 @@ func (n *Node) nativeRPC(owner string, req rpc.Request) rpc.Reply {
 	fail := func(code, message string) rpc.Reply {
 		return rpc.Reply{ID: req.ID, Error: &rpc.Error{Code: code, Message: message}}
 	}
-	if (strings.HasPrefix(req.Op, "terminal.") && n.Terminals == nil) || (strings.HasPrefix(req.Op, "agent.") && n.Agents == nil) {
+	terminalOp := req.Op == "workspace.list" || strings.HasPrefix(req.Op, "terminal.")
+	if (terminalOp && n.Terminals == nil) || (strings.HasPrefix(req.Op, "agent.") && n.Agents == nil) {
 		return fail("forbidden", "Native capability is disabled")
 	}
 	var msg Message
@@ -26,14 +27,14 @@ func (n *Node) nativeRPC(owner string, req rpc.Request) rpc.Reply {
 		return fail("invalid_request", "Invalid native request")
 	}
 	msg.Type = strings.Replace(req.Op, ".", "_", 1)
-	allowed := map[string]bool{"terminal_create": true, "terminal_execute": true, "terminal_read": true, "terminal_close": true, "terminal_list": true, "agent_open": true, "agent_send": true, "agent_steer": true, "agent_respond": true, "agent_interrupt": true, "agent_events": true, "agent_status": true, "agent_list": true, "agent_close": true}
+	allowed := map[string]bool{"workspace_list": true, "terminal_create": true, "terminal_execute": true, "terminal_read": true, "terminal_close": true, "terminal_list": true, "agent_open": true, "agent_send": true, "agent_steer": true, "agent_respond": true, "agent_interrupt": true, "agent_events": true, "agent_status": true, "agent_list": true, "agent_close": true}
 	if !allowed[msg.Type] {
 		return fail("unsupported_feature", "Operation not implemented")
 	}
 	execute := func() rpc.Reply {
 		var data any
 		var err error
-		if strings.HasPrefix(msg.Type, "terminal_") {
+		if terminalOp {
 			data, err = n.terminalAction(msg)
 		} else {
 			data, err = n.agentAction(msg)
@@ -45,7 +46,7 @@ func (n *Node) nativeRPC(owner string, req rpc.Request) rpc.Reply {
 	}
 	// Read-only operations do not need side-effect receipts and can return
 	// large event pages; avoid retaining their output in memory.
-	readonly := msg.Type == "terminal_read" || msg.Type == "terminal_list" || msg.Type == "agent_events" || msg.Type == "agent_status" || msg.Type == "agent_list"
+	readonly := msg.Type == "workspace_list" || msg.Type == "terminal_read" || msg.Type == "terminal_list" || msg.Type == "agent_events" || msg.Type == "agent_status" || msg.Type == "agent_list"
 	if readonly {
 		if !n.paired(owner) {
 			return fail("unauthorized", "Authentication required")

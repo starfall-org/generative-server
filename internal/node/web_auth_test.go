@@ -157,6 +157,9 @@ func TestWebAuthLifecycle(t *testing.T) {
 	if w := web.request("POST", "/web/rpc", `{"id":"native","op":"terminal.list"}`, nil); w.Code != 403 {
 		t.Fatal("browser gained native terminal access", w.Code, w.Body)
 	}
+	if w := web.request("POST", "/web/rpc", `{"id":"workspaces","op":"workspace.list"}`, nil); w.Code != 403 {
+		t.Fatal("browser gained native workspace access", w.Code, w.Body)
+	}
 	for _, path := range []string{"/web/rpc", "/web/auth/logout"} {
 		if w := web.request("POST", path, "{}", func(r *http.Request) { r.Header.Del("Origin") }); w.Code != 403 {
 			t.Fatal("mutation without an Origin accepted", path, w.Code, w.Body)

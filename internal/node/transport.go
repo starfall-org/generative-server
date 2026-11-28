@@ -47,6 +47,8 @@ type Message struct {
 	WaitMS         int             `json:"wait_ms,omitempty"`
 	Rows           int             `json:"rows,omitempty"`
 	Cols           int             `json:"cols,omitempty"`
+	PWD            string          `json:"pwd,omitempty"`
+	After          string          `json:"after,omitempty"`
 	Agent          *agent.Spec     `json:"agent,omitempty"`
 	AgentSessionID string          `json:"agent_session_id,omitempty"`
 	Prompt         string          `json:"prompt,omitempty"`
@@ -328,7 +330,7 @@ func (n *Node) handleTCP(conn net.Conn) {
 			return
 		case "tools_list":
 			_ = p.send(map[string]any{"type": "tools_list", "tools": n.builtinTools()})
-		case "terminal_create", "terminal_execute", "terminal_read", "terminal_close", "terminal_list":
+		case "workspace_list", "terminal_create", "terminal_execute", "terminal_read", "terminal_close", "terminal_list":
 			n.handleTerminal(p, msg)
 		case "agent_open", "agent_send", "agent_steer", "agent_events", "agent_respond", "agent_interrupt", "agent_status", "agent_list", "agent_close":
 			n.handleAgent(p, msg)

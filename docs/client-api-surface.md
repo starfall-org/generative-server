@@ -181,7 +181,7 @@ The event's `conversation.messages` is illustrative here. In reality it contains
 | `tools.list` | Read the paired client's server tool catalog |
 | `tool.list` / `tool.call` | Discover/execute authorized tools |
 | `config.get` / `config.save` | Server-managed nonsecret YAML configuration |
-| `terminal.*` / `agent.*` | Optional native tools when enabled by server administrator |
+| `workspace.list` / `terminal.*` / `agent.*` | Optional native operations when enabled by the server administrator |
 
 `session.list` returns a lightweight projection of conversation metadata, including
 creation and update times, provider, model, profile, reasoning effort, token count,
@@ -322,6 +322,19 @@ Send `tools.list` without a `session_id`. It returns
 for paired identities allowed to use the enabled terminal feature, and
 `{"version":1,"tools":[]}` when no tools are available. Listing tools does
 not start a shell. The existing `terminal.*` RPCs are used for execution.
+
+With terminal access enabled, `workspace.list` takes an optional absolute
+`pwd` and lists child directories. The response contains the browsed `pwd`
+and `workspaces`, each with a directory basename as `name` and an absolute
+path as `pwd`. Send `next_after` as `after` with the same `pwd` to fetch another
+page. Browsing starts in the server user's home directory unless the administrator
+sets `--terminal-cwd`.
+
+Select a workspace by passing its `pwd` to `terminal.create`. Omit `pwd` to
+start the shell in the server user's home directory. Both `terminal.create` and
+`terminal.list` report the shell's initial `pwd` and a `workspace` object or
+`null` when none was selected. `terminal.execute` continues to target the
+interactive shell by `terminal_id`.
 
 ## 5. Streaming, reconnect and permanent recovery
 

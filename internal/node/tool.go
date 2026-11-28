@@ -20,8 +20,10 @@ type BuiltinTool struct {
 func (n *Node) builtinTools() []BuiltinTool {
 	enabled := n.Terminals != nil
 	return []BuiltinTool{
-		{Name: "terminal_create", Description: "Open a new interactive terminal session on the self-hosted server.", Enabled: enabled,
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"rows": map[string]any{"type": "integer", "minimum": 10, "maximum": 200}, "cols": map[string]any{"type": "integer", "minimum": 20, "maximum": 400}}}},
+		{Name: "workspace_list", Description: "List child directories as workspaces, each with its name and absolute pwd.", Enabled: enabled,
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"pwd": map[string]any{"type": "string"}, "after": map[string]any{"type": "string"}}}},
+		{Name: "terminal_create", Description: "Open an interactive terminal in the selected workspace or the server user's home directory.", Enabled: enabled,
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"rows": map[string]any{"type": "integer", "minimum": 10, "maximum": 200}, "cols": map[string]any{"type": "integer", "minimum": 20, "maximum": 400}, "pwd": map[string]any{"type": "string", "description": "Optional absolute workspace path"}}}},
 		{Name: "terminal_execute", catalogID: "execute", displayName: "Execute", Description: "Send a shell command or multiline snippet to a terminal. It continues after the client disconnects.", Enabled: enabled,
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"terminal_id": map[string]any{"type": "string"}, "command": map[string]any{"type": "string"}, "wait_ms": map[string]any{"type": "integer", "minimum": 0, "maximum": 3000}}, "required": []string{"terminal_id", "command"}}},
 		{Name: "terminal_read", Description: "Read pending terminal stdout/stderr/PTY bytes using a bounded byte offset.", Enabled: enabled,
@@ -54,12 +56,23 @@ func (n *Node) terminalAction(msg Message) (any, error) {
 		return nil, errors.New("terminal tools disabled; start server with --enable-terminal")
 	}
 	switch msg.Type {
-	case "terminal_create":
-		id, err := mgr.Create(msg.Rows, msg.Cols)
+	case "workspace_list":
+		page, err := mgr.Workspaces(msg.PWD, msg.After)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"type": "terminal_created", "terminal_id": id}, nil
+		return struct {
+			Type string `json:"type"`
+			terminal.WorkspacePage
+		}{Type: "workspace_list", WorkspacePage: page}, nil
+	case "terminal_create":
+		created, err := mgr.Create(msg.Rows, msg.Cols, msg.PWD)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"type": "terminal_created", "terminal_id": created.ID, "pwd": created.PWD, "workspace": created.Workspace,
+		}, nil
 	case "terminal_execute":
 		return mgr.Execute(msg.TerminalID, msg.Command, msg.WaitMS)
 	case "terminal_read":

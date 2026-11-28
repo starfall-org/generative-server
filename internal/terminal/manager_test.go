@@ -3,6 +3,7 @@ package terminal
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -40,10 +41,11 @@ func TestCreateExecuteReadClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.CloseAll()
-	id, err := m.Create(24, 80)
+	created, err := m.Create(24, 80, "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	id := created.ID
 	if id == "" {
 		t.Fatal("missing terminal ID")
 	}
@@ -88,12 +90,13 @@ func TestParallelTerminalsAndCapacity(t *testing.T) {
 	defer m.CloseAll()
 	ids := make([]string, MaxTerminals)
 	for i := range ids {
-		ids[i], err = m.Create(24, 80)
+		created, err := m.Create(24, 80, "")
 		if err != nil {
 			t.Fatal(err)
 		}
+		ids[i] = created.ID
 	}
-	if _, err = m.Create(24, 80); err == nil {
+	if _, err = m.Create(24, 80, ""); err == nil {
 		t.Fatal("max active terminals not enforced")
 	}
 	var wg sync.WaitGroup
@@ -113,7 +116,7 @@ func TestParallelTerminalsAndCapacity(t *testing.T) {
 	if err = m.Close(ids[0]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = m.Create(24, 80); err != nil {
+	if _, err = m.Create(24, 80, ""); err != nil {
 		t.Fatal("capacity not returned after close:", err)
 	}
 }
@@ -127,13 +130,14 @@ func TestTerminalBoundsAndNonPersistent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.CloseAll()
-	if _, err := m.Create(1, 1); err == nil {
+	if _, err := m.Create(1, 1, cwd); err == nil {
 		t.Fatal("bad dimensions accepted")
 	}
-	id, err := m.Create(0, 0)
+	created, err := m.Create(0, 0, cwd)
 	if err != nil {
 		t.Fatal(err)
 	}
+	id := created.ID
 	for _, command := range []string{"", "x\x00y", strings.Repeat("x", MaxCommandBytes+1)} {
 		if _, err := m.Execute(id, command, 0); err == nil {
 			t.Fatalf("invalid command accepted len=%d", len(command))
@@ -160,10 +164,11 @@ func TestTerminalReadBufferBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.CloseAll()
-	id, err := m.Create(24, 80)
+	created, err := m.Create(24, 80, "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	id := created.ID
 	// Read result truncation works even if the process produced excessive output.
 	if _, err := m.Execute(id, "head -c 350000 /dev/zero | tr '\\000' x", 0); err != nil {
 		t.Fatal(err)
@@ -185,4 +190,36 @@ func TestTerminalReadBufferBound(t *testing.T) {
 		}
 	}
 	t.Fatal("output buffer did not enforce 256 KiB limit")
+}
+
+func TestWorkspaceListingContinuesAfterLastDirectory(t *testing.T) {
+	root := t.TempDir()
+	m, err := NewManager(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirName := func(index int) string { return fmt.Sprintf("project-%04d", index) }
+	for i := range workspacePageSize + 1 {
+		if err := os.Mkdir(filepath.Join(root, dirName(i)), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "project-0000.txt"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := m.Workspaces("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.PWD != root || len(first.Workspaces) != workspacePageSize || first.NextAfter != dirName(workspacePageSize-1) {
+		t.Fatalf("first page: pwd=%q size=%d after=%q", first.PWD, len(first.Workspaces), first.NextAfter)
+	}
+	name := dirName(workspacePageSize)
+	final, err := m.Workspaces(first.PWD, first.NextAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(final.Workspaces) != 1 || final.Workspaces[0] != (Workspace{Name: name, PWD: filepath.Join(root, name)}) || final.NextAfter != "" {
+		t.Fatalf("final page: %+v", final)
+	}
 }

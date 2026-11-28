@@ -980,7 +980,7 @@ func run(args []string) error {
 		allowLocalAPI := fs.Bool("allow-local-api", false, "allow v5 runtime connections to loopback API endpoints")
 		allowProviderProxy := fs.Bool("allow-provider-proxy", false, "allow paired clients to use trusted HTTP/SOCKS5 provider proxies")
 		enableTerminal := fs.Bool("enable-terminal", false, "enable remote terminal creation and shell execution for authenticated clients")
-		terminalCWD := fs.String("terminal-cwd", "", "working directory for remote terminal shells; defaults to current directory")
+		terminalCWD := fs.String("terminal-cwd", "", "starting directory for workspace browsing; defaults to the user's home directory")
 		enableAgent := fs.Bool("enable-agent", false, "allow paired clients to control structured Claude Code, Codex and OpenCode sessions")
 		agentRoot := fs.String("agent-root", "", "working directory root for new agent processes; defaults to current directory")
 		if err := fs.Parse(args[1:]); err != nil {

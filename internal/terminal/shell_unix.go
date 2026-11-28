@@ -35,7 +35,7 @@ func startShell(cwd string, rows, cols int) (*exec.Cmd, io.ReadWriteCloser, erro
 	}
 	cmd := exec.Command(shell, "-i")
 	cmd.Dir = cwd
-	cmd.Env = scrubEnvironment(os.Environ())
+	cmd.Env = scrubEnvironment(cmd.Environ())
 	master, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
 	if err != nil {
 		return nil, nil, err

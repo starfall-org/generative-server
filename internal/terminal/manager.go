@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -26,26 +24,29 @@ const (
 )
 
 type Manager struct {
-	mu      sync.Mutex
-	terms   map[string]*terminal
-	cwd     string
-	stopped bool
+	mu        sync.Mutex
+	terms     map[string]*terminal
+	home      string
+	browseDir string
+	stopped   bool
 }
 type terminal struct {
-	id       string
-	cmd      *exec.Cmd
-	pty      io.ReadWriteCloser
-	writeMu  sync.Mutex
-	mu       sync.Mutex
-	output   []byte
-	floor    uint64
-	next     uint64
-	running  bool
-	exitCode *int
-	updates  chan struct{}
-	done     chan struct{}
-	readDone chan struct{}
-	lastUse  time.Time
+	id        string
+	pwd       string
+	workspace *Workspace
+	cmd       *exec.Cmd
+	pty       io.ReadWriteCloser
+	writeMu   sync.Mutex
+	mu        sync.Mutex
+	output    []byte
+	floor     uint64
+	next      uint64
+	running   bool
+	exitCode  *int
+	updates   chan struct{}
+	done      chan struct{}
+	readDone  chan struct{}
+	lastUse   time.Time
 }
 type ReadResult struct {
 	Type       string `json:"type"`
@@ -59,32 +60,13 @@ type ReadResult struct {
 	DataBase64 string `json:"data_base64"`
 }
 type Descriptor struct {
-	ID      string `json:"terminal_id"`
-	Running bool   `json:"running"`
-	Offset  uint64 `json:"next_offset"`
+	ID        string     `json:"terminal_id"`
+	Running   bool       `json:"running"`
+	Offset    uint64     `json:"next_offset"`
+	PWD       string     `json:"pwd"`
+	Workspace *Workspace `json:"workspace"`
 }
 
-func NewManager(cwd string) (*Manager, error) {
-	if cwd == "" {
-		var err error
-		cwd, err = os.Getwd()
-		if err != nil {
-			return nil, err
-		}
-	}
-	abs, err := filepath.Abs(cwd)
-	if err != nil {
-		return nil, err
-	}
-	info, err := os.Stat(abs)
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() {
-		return nil, errors.New("terminal working directory is not a directory")
-	}
-	return &Manager{terms: make(map[string]*terminal), cwd: abs}, nil
-}
 func (m *Manager) get(id string) (*terminal, error) {
 	if id == "" || len(id) > 128 {
 		return nil, errors.New("invalid terminal_id")
@@ -100,7 +82,7 @@ func (m *Manager) get(id string) (*terminal, error) {
 	t.mu.Unlock()
 	return t, nil
 }
-func (m *Manager) Create(rows, cols int) (string, error) {
+func (m *Manager) Create(rows, cols int, pwd string) (Descriptor, error) {
 	if rows == 0 {
 		rows = 24
 	}
@@ -108,12 +90,22 @@ func (m *Manager) Create(rows, cols int) (string, error) {
 		cols = 80
 	}
 	if rows < 10 || rows > 200 || cols < 20 || cols > 400 {
-		return "", errors.New("invalid terminal dimensions")
+		return Descriptor{}, errors.New("invalid terminal dimensions")
+	}
+	var workspace *Workspace
+	if pwd == "" {
+		pwd = m.home
+	} else {
+		selected, err := resolveWorkspace(pwd)
+		if err != nil {
+			return Descriptor{}, err
+		}
+		pwd, workspace = selected.PWD, &selected
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.stopped {
-		return "", errors.New("terminal manager stopped")
+		return Descriptor{}, errors.New("terminal manager stopped")
 	}
 	// Reap old idle terminals before enforcing the quota.
 	for id, t := range m.terms {
@@ -126,21 +118,21 @@ func (m *Manager) Create(rows, cols int) (string, error) {
 		}
 	}
 	if len(m.terms) >= MaxTerminals {
-		return "", fmt.Errorf("terminal capacity reached (%d)", MaxTerminals)
+		return Descriptor{}, fmt.Errorf("terminal capacity reached (%d)", MaxTerminals)
 	}
 	id, err := terminalid.New()
 	if err != nil {
-		return "", err
+		return Descriptor{}, err
 	}
-	cmd, stream, err := startShell(m.cwd, rows, cols)
+	cmd, stream, err := startShell(pwd, rows, cols)
 	if err != nil {
-		return "", err
+		return Descriptor{}, err
 	}
-	t := &terminal{id: id, cmd: cmd, pty: stream, updates: make(chan struct{}, 1), done: make(chan struct{}), readDone: make(chan struct{}), running: true, lastUse: time.Now()}
+	t := &terminal{id: id, pwd: pwd, workspace: workspace, cmd: cmd, pty: stream, updates: make(chan struct{}, 1), done: make(chan struct{}), readDone: make(chan struct{}), running: true, lastUse: time.Now()}
 	m.terms[id] = t
 	go t.readLoop()
 	go t.waitLoop()
-	return id, nil
+	return Descriptor{ID: id, PWD: pwd, Workspace: workspace, Running: true}, nil
 }
 func (t *terminal) notifyLocked() {
 	select {
@@ -288,7 +280,7 @@ func (m *Manager) List() []Descriptor {
 	res := make([]Descriptor, 0, len(m.terms))
 	for _, t := range m.terms {
 		t.mu.Lock()
-		res = append(res, Descriptor{ID: t.id, Running: t.running, Offset: t.next})
+		res = append(res, Descriptor{ID: t.id, PWD: t.pwd, Workspace: t.workspace, Running: t.running, Offset: t.next})
 		t.mu.Unlock()
 	}
 	return res

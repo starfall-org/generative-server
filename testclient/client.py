@@ -26,7 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 FRAME_LIMIT = 4 * 1024 * 1024
 
@@ -518,8 +518,11 @@ def terminal_request(auth: dict[str, Any], action: str, **values: Any) -> dict[s
         "workspaces": "workspace_list",
         "create": "terminal_create",
         "execute": "terminal_execute",
+        "input": "terminal_input",
+        "resize": "terminal_resize",
         "read": "terminal_read",
         "close": "terminal_close",
+        "delete": "terminal_delete",
         "list": "terminal_list",
         "tools": "tools_list",
     }
@@ -532,6 +535,28 @@ def terminal_request(auth: dict[str, Any], action: str, **values: Any) -> dict[s
         if answer.get("type") == "error":
             raise RuntimeError(answer.get("message") or "server rejected terminal request")
         return answer
+
+
+def terminal_stream(
+    auth: dict[str, Any], terminal_id: str, offset: int = 0, *, timeout: float | None = None,
+) -> Iterator[dict[str, Any]]:
+    with secure_socket(auth["endpoint"], auth["fingerprint"]) as sock:
+        write_frame(sock, {"type": "auth", "protocol": 5, "client_id": auth["client_id"], "secret": auth["secret"]})
+        if read_frame(sock).get("type") != "paired":
+            raise RuntimeError("Terminal stream authentication failed")
+        stream_id = secrets.token_hex(16)
+        write_frame(sock, {"id": stream_id, "op": "terminal.attach", "data": {"terminal_id": terminal_id, "offset": offset}})
+        reply = read_frame(sock)
+        if reply.get("id") != stream_id or not reply.get("ok"):
+            raise RuntimeError(reply.get("error", {}).get("message", "Terminal attach failed"))
+        sock.settimeout(timeout)
+        while True:
+            event = read_frame(sock)
+            if event.get("stream_id") != stream_id:
+                continue
+            yield event
+            if event["type"] == "terminal_exit":
+                return
 
 
 def main() -> None:
@@ -565,12 +590,13 @@ def main() -> None:
     work.add_argument("--arguments-file", type=Path)
     work.add_argument("--timeout", type=int, default=120)
     term = subs.add_parser("terminal", help="Browse workspaces and use an authenticated remote terminal")
-    term.add_argument("action", choices=("workspaces", "create", "execute", "read", "close", "list", "tools"))
+    term.add_argument("action", choices=("workspaces", "create", "attach", "execute", "input", "resize", "read", "close", "delete", "list", "tools"))
     term.add_argument("--state", type=Path, default=Path("testclient-state.json"))
     term.add_argument("--pwd", help="Absolute remote directory to browse or select when creating a terminal")
     term.add_argument("--after", help="Next page cursor from workspace browsing")
     term.add_argument("--terminal-id")
     term.add_argument("--command", dest="shell_command")
+    term.add_argument("--data-base64", help="Raw input bytes in Base64 for terminal input")
     term.add_argument("--offset", type=int, default=0)
     term.add_argument("--max-bytes", type=int, default=65536)
     term.add_argument("--wait-ms", type=int, default=200)
@@ -603,7 +629,7 @@ def main() -> None:
         auth = json.loads(args.state.read_text())
         auth["_state_path"] = str(args.state)
         values = {}
-        if args.action == "create":
+        if args.action in ("create", "resize"):
             values = {"rows": args.rows, "cols": args.cols}
         if args.pwd is not None:
             if args.action not in ("workspaces", "create"):
@@ -613,14 +639,28 @@ def main() -> None:
             if args.action != "workspaces":
                 parser.error("--after is only supported for workspaces")
             values["after"] = args.after
-        if args.action in ("execute", "read", "close"):
+        if args.action in ("attach", "execute", "input", "resize", "read", "close", "delete"):
             if not args.terminal_id:
-                parser.error("terminal ID is required for execute/read/close")
+                parser.error(f"--terminal-id is required for terminal {args.action}")
             values["terminal_id"] = args.terminal_id
+        if args.action == "attach":
+            try:
+                for event in terminal_stream(auth, args.terminal_id, args.offset):
+                    if event["truncated"]:
+                        print(f"Terminal output resumes at offset {event['offset']}", file=sys.stderr)
+                    sys.stdout.buffer.write(base64.b64decode(event["data_base64"]))
+                    sys.stdout.buffer.flush()
+            except KeyboardInterrupt:
+                return
+            return
         if args.action == "execute":
             if not args.shell_command:
                 parser.error("--command is required for terminal execute")
             values.update({"command": args.shell_command, "wait_ms": args.wait_ms})
+        if args.action == "input":
+            if not args.data_base64:
+                parser.error("--data-base64 is required for terminal input")
+            values["data_base64"] = args.data_base64
         if args.action == "read":
             values.update({"offset": args.offset, "max_bytes": args.max_bytes,
                            "wait_ms": args.wait_ms})
@@ -637,6 +677,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (RuntimeError, OSError, ValueError, KeyError, urllib.error.HTTPError, subprocess.CalledProcessError) as exc:
+    except (RuntimeError, EOFError, OSError, ValueError, KeyError, urllib.error.HTTPError, subprocess.CalledProcessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)

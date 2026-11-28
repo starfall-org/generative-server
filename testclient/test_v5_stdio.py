@@ -1,4 +1,5 @@
 """Exercise SSH-style stdio without using the daemon TCP data endpoint."""
+import base64
 import http.server
 import client
 import json
@@ -42,7 +43,7 @@ class StdioIntegration(unittest.TestCase):
     def test_ticket_pairing_and_memory_rpc_through_stdio(self):
         with tempfile.TemporaryDirectory(prefix='ssg-stdio-') as temp:
             root = Path(temp) / 'identity'
-            server = ServerRunner(root, allow_local_api=True)
+            server = ServerRunner(root, allow_local_api=True, enable_terminal=True)
             server.start()
             try:
                 invite = json.loads(subprocess.check_output([str(BINARY), 'handshake', '--stdio', '--ipc', str(server.ipc)]))
@@ -53,7 +54,7 @@ class StdioIntegration(unittest.TestCase):
                     self.assertEqual(paired['type'], 'paired')
                     self.assertTrue(paired['secret'])
                     conversation = {'id': 'stdio', 'title': 'hello', 'created_at': 1, 'updated_at': 2, 'messages': []}
-                    write_frame(bridge.stdin, {'id': 'open', 'op': 'session.open', 'session_id': 'stdio', 'data': {'storage': 'memory', 'conversation': conversation}})
+                    write_frame(bridge.stdin, {'id': 'open', 'op': 'session.open', 'session_id': 'stdio', 'data': {'storage': 'memory', 'conversation': conversation, 'after': 0}})
                     self.assertTrue(read_frame(bridge.stdout)['ok'])
                     write_frame(bridge.stdin, {'id': 'get', 'op': 'session.get', 'session_id': 'stdio', 'data': {}})
                     self.assertTrue(read_frame(bridge.stdout)['ok'])
@@ -81,6 +82,35 @@ class StdioIntegration(unittest.TestCase):
                     self.assertTrue(list((root / 'data' / 'chats').glob('*.json')))
                     for stored in (root / 'data' / 'chats').glob('*.json'):
                         self.assertNotIn(SENTINEL, stored.read_text())
+                    write_frame(bridge.stdin, {'id': 'terminal', 'op': 'terminal.create'})
+                    created = read_frame(bridge.stdout)
+                    self.assertTrue(created['ok'], created)
+                    terminal = {'terminal_id': created['data']['terminal_id']}
+                    write_frame(bridge.stdin, {'id': 'attach', 'op': 'terminal.attach', 'data': terminal})
+                    attached = read_frame(bridge.stdout)
+                    self.assertTrue(attached['ok'], attached)
+                    keys = base64.b64encode(b"printf '%s%s\\n' 'STDIO' '_TERMINAL'\r").decode()
+                    write_frame(bridge.stdin, {'id': 'input', 'op': 'terminal.input',
+                                               'data': {**terminal, 'data_base64': keys}})
+                    output = b''
+                    accepted = False
+                    while not (accepted and b'STDIO_TERMINAL' in output):
+                        message = read_frame(bridge.stdout)
+                        if message.get('id') == 'input':
+                            self.assertTrue(message['ok'], message)
+                            accepted = True
+                        if message.get('stream_id') == 'attach':
+                            output += base64.b64decode(message['data_base64'])
+                    write_frame(bridge.stdin, {'id': 'delete', 'op': 'terminal.delete', 'data': terminal})
+                    deleted = False
+                    exited = False
+                    while not (deleted and exited):
+                        message = read_frame(bridge.stdout)
+                        if message.get('id') == 'delete':
+                            self.assertTrue(message['ok'], message)
+                            deleted = True
+                        if message.get('type') == 'terminal_exit':
+                            exited = True
                     bridge.stdin.close()
                     self.assertEqual(bridge.wait(timeout=5), 0, bridge.stderr.read())
                 finally:

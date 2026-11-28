@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
@@ -123,14 +125,14 @@ class TerminalIntegration(unittest.TestCase):
             executed=json.loads(subprocess.check_output([
                 sys.executable,str(Path(__file__).with_name("client.py")),
                 "terminal","execute","--state",str(self.root/"client-a.json"),
-                "--terminal-id",tid,"--command","printf '%s%s' 'CLI' '_TERMINAL_OK'",
+                f"--terminal-id={tid}","--command","printf '%s%s' 'CLI' '_TERMINAL_OK'",
                 "--wait-ms","200"],text=True))
             self.assertEqual(executed["type"],"terminal_executed")
             output,_=self.wait_for(tid,0,"CLI_TERMINAL_OK")
             self.assertIn("CLI_TERMINAL_OK",output)
         finally:
             subprocess.check_call([sys.executable,str(Path(__file__).with_name("client.py")),
-                "terminal","close","--state",str(self.root/"client-a.json"),"--terminal-id",tid],
+                "terminal","close","--state",str(self.root/"client-a.json"),f"--terminal-id={tid}"],
                 stdout=subprocess.DEVNULL)
 
     def test_05_terminal_create_requires_authenticated_pairing(self):
@@ -172,6 +174,70 @@ class TerminalIntegration(unittest.TestCase):
                     self.wait_for(tid, 0, pwd + "\r\n")
                 finally:
                     self.call("close", terminal_id=tid)
+
+    def test_07_stream_raw_input_resize_and_delete(self):
+        terminal_id = self.call("create")["terminal_id"]
+
+        def send(data: bytes):
+            result = self.call("input", terminal_id=terminal_id, data_base64=base64.b64encode(data).decode())
+            self.assertEqual(result["bytes_accepted"], len(data))
+
+        def until(stream, expected: bytes):
+            received = b""
+            for event in stream:
+                data = base64.b64decode(event["data_base64"])
+                self.assertEqual(len(data), event["next_offset"] - event["offset"])
+                received += data
+                if expected in received:
+                    return event["next_offset"]
+            self.fail(f"Terminal exited before {expected!r} was received")
+
+        def attach(offset: int = 0):
+            args = [sys.executable, str(Path(__file__).with_name("client.py")), "terminal", "attach",
+                    "--state", str(self.root / "client-a.json"), f"--terminal-id={terminal_id}",
+                    "--offset", str(offset)]
+            return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        deleted = False
+        try:
+            with self.assertRaises(RuntimeError):
+                self.call("input", terminal_id=terminal_id, data_base64="invalid!")
+            self.call("resize", terminal_id=terminal_id, rows=42, cols=112)
+            with closing(client.terminal_stream(self.first, terminal_id, timeout=8)) as stream:
+                send(b"printf '%s%s\\n' 'STREAM'")
+                send(b" '_ACTIVE'\r")
+                offset = until(stream, b"STREAM_ACTIVE\r\n")
+
+            # Reattach using the CLI after new output was already buffered.
+            send(b"stty size\r")
+            self.wait_for(terminal_id, offset, "42 112")
+            watch = attach(offset)
+            try:
+                output = b""
+                deadline = time.monotonic() + 8
+                while b"42 112" not in output:
+                    timeout = max(0, deadline - time.monotonic())
+                    if not select.select([watch.stdout], [], [], timeout)[0]:
+                        self.fail("Terminal output did not resume")
+                    chunk = os.read(watch.stdout.fileno(), 4096)
+                    self.assertTrue(chunk, "Terminal attachment ended before replaying output")
+                    output += chunk
+                result = self.call("delete", second=True, terminal_id=terminal_id)
+                deleted = True
+                self.assertEqual(result["type"], "terminal_deleted")
+                stdout, stderr = watch.communicate(timeout=8)
+                self.assertEqual(watch.returncode, 0, stderr)
+                self.assertNotIn(b"STREAM_ACTIVE", output + stdout)
+            finally:
+                if watch.poll() is None:
+                    watch.kill()
+                    watch.communicate(timeout=8)
+            self.assertNotIn(terminal_id, [t["terminal_id"] for t in self.call("list")["terminals"]])
+            with self.assertRaises(RuntimeError):
+                send(b"unexpected")
+        finally:
+            if not deleted:
+                self.call("close", terminal_id=terminal_id)
 
     def test_99_server_restart_destroys_terminal_runtime(self):
         tid=self.call("create")["terminal_id"]

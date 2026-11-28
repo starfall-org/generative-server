@@ -3,9 +3,11 @@ package node
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/starfall-org/generative-server/internal/rpc"
+	"github.com/starfall-org/generative-server/internal/terminal"
 )
 
 type nativeReceipt struct {
@@ -27,8 +29,10 @@ func (n *Node) nativeRPC(owner string, req rpc.Request) rpc.Reply {
 		return fail("invalid_request", "Invalid native request")
 	}
 	msg.Type = strings.Replace(req.Op, ".", "_", 1)
-	allowed := map[string]bool{"workspace_list": true, "terminal_create": true, "terminal_execute": true, "terminal_read": true, "terminal_close": true, "terminal_list": true, "agent_open": true, "agent_send": true, "agent_steer": true, "agent_respond": true, "agent_interrupt": true, "agent_events": true, "agent_status": true, "agent_list": true, "agent_close": true}
-	if !allowed[msg.Type] {
+	switch msg.Type {
+	case "workspace_list", "terminal_create", "terminal_execute", "terminal_input", "terminal_resize", "terminal_read", "terminal_close", "terminal_delete", "terminal_list",
+		"agent_open", "agent_send", "agent_steer", "agent_respond", "agent_interrupt", "agent_events", "agent_status", "agent_list", "agent_close":
+	default:
 		return fail("unsupported_feature", "Operation not implemented")
 	}
 	execute := func() rpc.Reply {
@@ -39,15 +43,22 @@ func (n *Node) nativeRPC(owner string, req rpc.Request) rpc.Reply {
 		} else {
 			data, err = n.agentAction(msg)
 		}
-		if err != nil {
+		switch {
+		case errors.Is(err, terminal.ErrInvalidID), errors.Is(err, terminal.ErrInvalidInput), errors.Is(err, terminal.ErrInvalidSize):
+			return fail("invalid_request", err.Error())
+		case errors.Is(err, terminal.ErrNotFound):
+			return fail("not_found", err.Error())
+		case errors.Is(err, terminal.ErrInputFull):
+			return rpc.Reply{ID: req.ID, Error: &rpc.Error{Code: "resource_exhausted", Message: err.Error(), Retryable: true}}
+		case err != nil:
 			return fail("operation_failed", "Native operation failed")
 		}
 		return rpc.Reply{ID: req.ID, OK: true, Data: data}
 	}
-	// Read-only operations do not need side-effect receipts and can return
-	// large event pages; avoid retaining their output in memory.
-	readonly := msg.Type == "workspace_list" || msg.Type == "terminal_read" || msg.Type == "terminal_list" || msg.Type == "agent_events" || msg.Type == "agent_status" || msg.Type == "agent_list"
-	if readonly {
+	// Reads and high-frequency terminal I/O do not use the receipt table.
+	// In particular, clients must not replay keystrokes after a lost reply.
+	switch msg.Type {
+	case "workspace_list", "terminal_read", "terminal_list", "terminal_input", "terminal_resize", "agent_events", "agent_status", "agent_list":
 		if !n.paired(owner) {
 			return fail("unauthorized", "Authentication required")
 		}

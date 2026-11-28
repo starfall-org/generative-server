@@ -3,6 +3,7 @@
 package terminal
 
 import (
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -53,6 +54,9 @@ func startShell(cwd string, rows, cols int) (*exec.Cmd, io.ReadWriteCloser, erro
 		return nil, nil, err
 	}
 	return cmd, &pipeTerminal{reader: r, writer: w, stdin: stdin}, nil
+}
+func resizeShell(io.ReadWriteCloser, int, int) error {
+	return errors.New("resizing is unavailable for Windows pipe terminals")
 }
 func stopShell(cmd *exec.Cmd) {
 	if cmd != nil && cmd.Process != nil {

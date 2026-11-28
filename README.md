@@ -320,8 +320,10 @@ The model SDK adapters currently support **text streaming only**; model tool cal
 | `workspace_list` | List child directories as workspaces with their names and absolute paths (`pwd`) |
 | `terminal_create` | Open an interactive terminal in a selected workspace or the server user's home directory; returns an unguessable `terminal_id` |
 | `terminal_execute` | Write a shell command to the terminal's stdin; returns the first bounded output chunk |
+| `terminal_input` | Queue raw input bytes for an interactive terminal |
+| `terminal_resize` | Resize an interactive PTY on Linux or macOS |
 | `terminal_read` | Read captured PTY output by byte offset, with optional long polling |
-| `terminal_close` | Kill the shell/process group and free the in-memory buffers |
+| `terminal_delete` / `terminal_close` | Stop the shell and remove the session |
 | `terminal_list` | List terminals currently running on this personal server |
 | `tools_list` | Discover built-in tool schemas and whether terminal execution is enabled |
 
@@ -331,24 +333,42 @@ The model SDK adapters currently support **text streaming only**; model tool cal
 ./generative serve --enable-terminal
 ```
 
-Then, using a paired Python test client:
+Save the JSON from [one-time TCP pairing](#one-time-tcp-pairing-over-ssh) as
+`client-state.json` with owner-only permissions, then create a session using
+the Python test client.
 
 ```bash
 python3 testclient/client.py terminal tools --state client-state.json
 python3 testclient/client.py terminal workspaces --state client-state.json
 python3 testclient/client.py terminal create --state client-state.json
-# Copy the terminal_id from the JSON response:
-python3 testclient/client.py terminal execute --state client-state.json \
-  --terminal-id YOUR_TERMINAL_ID --command pwd
-python3 testclient/client.py terminal read --state client-state.json \
-  --terminal-id YOUR_TERMINAL_ID --offset 0 --wait-ms 300
-python3 testclient/client.py terminal close --state client-state.json \
-  --terminal-id YOUR_TERMINAL_ID
+```
+
+Copy `terminal_id` from the create response and attach to watch live output.
+
+```bash
+python3 testclient/client.py terminal attach --state client-state.json \
+  --terminal-id=YOUR_TERMINAL_ID
+```
+
+From another shell, send `pwd` followed by Enter. The attached viewer displays the output.
+
+```bash
+python3 testclient/client.py terminal input --state client-state.json \
+  --terminal-id=YOUR_TERMINAL_ID --data-base64=cHdkDQ==
+```
+
+Delete the session when finished. The attached viewer exits after the final output.
+
+```bash
+python3 testclient/client.py terminal delete --state client-state.json \
+  --terminal-id=YOUR_TERMINAL_ID
 ```
 
 With no workspace selected, a new terminal starts in the server user's `$HOME`. Pass `--pwd /absolute/directory` to `terminal create` to select a workspace, or to `terminal workspaces` to browse its child directories. Each workspace has the directory's basename as `name` and the absolute path as `pwd`. For more results, pass the returned `next_after` as `--after` and keep the same directory. The server flag `--terminal-cwd` sets the starting directory for workspace browsing.
 
 Terminal creation and listing report the initial `pwd` and the selected `workspace` (or `null`). Execute sends commands to the interactive shell, where a later `cd` changes the working directory for subsequent commands.
+
+Paired v5 clients can stream output through TCP, SSH stdio, WebSocket or HTTP SSE. [Terminal streaming API](docs/client-api-surface.md#interactive-terminal-streaming)
 
 The read/execute responses provide `text` plus `data_base64` (the original bytes), `offset`, `next_offset`, `truncated`, `running` and, after process exit, `exit_code`. Use the returned `next_offset` on the next read; no need to resend previous bytes. A `truncated:true` response means earlier output exceeded the bounded buffer.
 
@@ -426,9 +446,12 @@ Additional messages:
 | `workspace_list {pwd, after}` | `workspace_list {pwd, workspaces, next_after?}` | Browse workspaces by absolute path |
 | `terminal_create {rows, cols, pwd}` | `terminal_created {terminal_id, pwd, workspace}` | Create a terminal using an optional workspace path |
 | `terminal_execute {terminal_id, command, wait_ms}` | `terminal_executed` | Execute a command; return bounded PTY output |
+| `terminal_input {terminal_id, data_base64}` | `terminal_input_accepted {terminal_id, bytes_accepted}` | Queue raw terminal input |
+| `terminal_resize {terminal_id, rows, cols}` | `terminal_resized {terminal_id}` | Resize a Unix terminal |
 | `terminal_read {terminal_id, offset, max_bytes, wait_ms}` | `terminal_output` | Read terminal buffer incrementally |
 | `terminal_list` | `terminal_list {terminals}` | Discover all active terminals on the personal server |
 | `terminal_close {terminal_id}` | `terminal_closed` | Terminate terminal and free resources |
+| `terminal_delete {terminal_id}` | `terminal_deleted` | Stop and remove a terminal session |
 | `sync {session_id, since}` | `sync_begin`, `event*`, `sync_end` | Replay events then continuously subscribe |
 | `ack {session_id, seq}` | `ack_ok` | Release events **after** local durable write |
 | `status {session_id}` | `status` | Inspect active in-RAM job/event counts |

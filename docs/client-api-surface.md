@@ -336,6 +336,55 @@ start the shell in the server user's home directory. Both `terminal.create` and
 `null` when none was selected. `terminal.execute` continues to target the
 interactive shell by `terminal_id`.
 
+#### Interactive terminal streaming
+
+`terminal.create` starts a session and returns its `terminal_id`.
+`terminal.list` lists the sessions available to paired devices.
+`terminal.delete` stops the shell and removes the session. Existing callers
+can continue to use `terminal.close`.
+
+- Send `terminal.input` with `terminal_id` and `data_base64` to queue up to
+  16 KiB of raw input per call, including control keys. Send Enter explicitly.
+  The reply reports `bytes_accepted`. A full queue returns
+  `resource_exhausted`. Send input in order and avoid replaying requests with
+  an uncertain result. Use `terminal.resize` with `terminal_id`, `rows` and
+  `cols` to update a Unix PTY.
+- On TCP, SSH stdio or WebSocket, send `terminal.attach` with `terminal_id`
+  and optional byte `offset` (default 0). Its acknowledgement precedes
+  `terminal_output` frames, which carry the `stream_id` from the attach reply.
+  Use a fresh request ID when attaching again. `terminal.detach` with
+  `terminal_id` stops delivery on that connection. Ignore frames from a
+  detached `stream_id` if they were already in flight.
+- For HTTP, open `GET /v1/terminal/events?terminal_id=ID&offset=OFFSET` with
+  the paired client's bearer token. This SSE endpoint sends the same output
+  fields and sets the SSE event ID to `next_offset`. Use `Last-Event-ID` or
+  pass `offset` explicitly on reconnect. Send input and lifecycle operations
+  through `POST /v1/rpc`.
+
+For either stream, decode `data_base64` to render the original bytes and
+save `next_offset` after consuming each frame. `truncated: true` means the
+terminal's bounded buffer has discarded bytes before the returned `offset`.
+`terminal_exit` follows the final output frame and carries the exit code.
+Disconnecting detaches the viewer. The session stays available until it is
+deleted, the daemon stops, or an exited session is reaped.
+
+Each line below represents one request on an authenticated TCP, SSH stdio,
+or WebSocket connection. Replace `TERMINAL_ID` with `data.terminal_id` from
+the create reply. Wait for the attach reply before sending the input. The
+sample input encodes `pwd` followed by Enter.
+
+```jsonl
+{"id":"create-1","op":"terminal.create","data":{"rows":24,"cols":80}}
+{"id":"stream-1","op":"terminal.attach","data":{"terminal_id":"TERMINAL_ID","offset":0}}
+{"id":"input-1","op":"terminal.input","data":{"terminal_id":"TERMINAL_ID","data_base64":"cHdkDQ=="}}
+```
+
+After consuming the output, send `terminal.delete` to end the session.
+
+```json
+{"id":"delete-1","op":"terminal.delete","data":{"terminal_id":"TERMINAL_ID"}}
+```
+
 ## 5. Streaming, reconnect and permanent recovery
 
 ```mermaid

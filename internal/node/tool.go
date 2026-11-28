@@ -1,6 +1,7 @@
 package node
 
 import (
+	"encoding/base64"
 	"errors"
 
 	"github.com/starfall-org/generative-server/internal/rpc"
@@ -29,6 +30,12 @@ func (n *Node) builtinTools() []BuiltinTool {
 		{Name: "terminal_read", Description: "Read pending terminal stdout/stderr/PTY bytes using a bounded byte offset.", Enabled: enabled,
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"terminal_id": map[string]any{"type": "string"}, "offset": map[string]any{"type": "integer", "minimum": 0}, "wait_ms": map[string]any{"type": "integer", "minimum": 0, "maximum": 3000}}, "required": []string{"terminal_id"}}},
 		{Name: "terminal_close", Description: "Terminate the terminal shell and its child process group.", Enabled: enabled,
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"terminal_id": map[string]any{"type": "string"}}, "required": []string{"terminal_id"}}},
+		{Name: "terminal_input", Description: "Queue raw keystrokes for the terminal without adding a newline.", Enabled: enabled,
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"terminal_id": map[string]any{"type": "string"}, "data_base64": map[string]any{"type": "string"}}, "required": []string{"terminal_id", "data_base64"}}},
+		{Name: "terminal_resize", Description: "Set the terminal's row and column count.", Enabled: enabled,
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"terminal_id": map[string]any{"type": "string"}, "rows": map[string]any{"type": "integer", "minimum": 10, "maximum": 200}, "cols": map[string]any{"type": "integer", "minimum": 20, "maximum": 400}}, "required": []string{"terminal_id", "rows", "cols"}}},
+		{Name: "terminal_delete", Description: "Stop and remove a terminal session.", Enabled: enabled,
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"terminal_id": map[string]any{"type": "string"}}, "required": []string{"terminal_id"}}},
 		{Name: "terminal_list", Description: "List active terminals available to any paired client on this personal server.", Enabled: enabled,
 			InputSchema: map[string]any{"type": "object"}},
@@ -75,13 +82,34 @@ func (n *Node) terminalAction(msg Message) (any, error) {
 		}, nil
 	case "terminal_execute":
 		return mgr.Execute(msg.TerminalID, msg.Command, msg.WaitMS)
+	case "terminal_input":
+		if len(msg.TerminalInput) > base64.StdEncoding.EncodedLen(terminal.MaxCommandBytes) {
+			return nil, terminal.ErrInvalidInput
+		}
+		data, err := base64.StdEncoding.DecodeString(msg.TerminalInput)
+		if err != nil {
+			return nil, terminal.ErrInvalidInput
+		}
+		if err := mgr.Input(msg.TerminalID, data); err != nil {
+			return nil, err
+		}
+		return map[string]any{"type": "terminal_input_accepted", "terminal_id": msg.TerminalID, "bytes_accepted": len(data)}, nil
+	case "terminal_resize":
+		if err := mgr.Resize(msg.TerminalID, msg.Rows, msg.Cols); err != nil {
+			return nil, err
+		}
+		return map[string]any{"type": "terminal_resized", "terminal_id": msg.TerminalID}, nil
 	case "terminal_read":
 		return mgr.Read(msg.TerminalID, msg.Offset, msg.MaxBytes, msg.WaitMS)
-	case "terminal_close":
+	case "terminal_close", "terminal_delete":
 		if err := mgr.Close(msg.TerminalID); err != nil {
 			return nil, err
 		}
-		return map[string]any{"type": "terminal_closed", "terminal_id": msg.TerminalID}, nil
+		typ := "terminal_closed"
+		if msg.Type == "terminal_delete" {
+			typ = "terminal_deleted"
+		}
+		return map[string]any{"type": typ, "terminal_id": msg.TerminalID}, nil
 	case "terminal_list":
 		return map[string]any{"type": "terminal_list", "terminals": mgr.List(), "max_terminals": terminal.MaxTerminals}, nil
 	default:

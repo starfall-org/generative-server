@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -21,6 +22,15 @@ const (
 	MaxTerminals    = 8
 	MaxWaitMS       = 3000
 	IdleTimeout     = 30 * time.Minute
+	inputQueueSize  = 16
+)
+
+var (
+	ErrInvalidID    = errors.New("invalid terminal_id")
+	ErrNotFound     = errors.New("terminal not found or already closed")
+	ErrInvalidInput = errors.New("empty or oversized terminal input")
+	ErrInvalidSize  = errors.New("invalid terminal dimensions")
+	ErrInputFull    = errors.New("terminal input buffer is full")
 )
 
 type Manager struct {
@@ -36,18 +46,29 @@ type terminal struct {
 	workspace *Workspace
 	cmd       *exec.Cmd
 	pty       io.ReadWriteCloser
-	writeMu   sync.Mutex
+	executeMu sync.Mutex
 	mu        sync.Mutex
 	output    []byte
 	floor     uint64
 	next      uint64
 	running   bool
+	closing   bool
 	exitCode  *int
 	updates   chan struct{}
+	input     chan inputWrite
 	done      chan struct{}
 	readDone  chan struct{}
 	lastUse   time.Time
 }
+type inputWrite struct {
+	data   []byte
+	result chan writeResult
+}
+type writeResult struct {
+	offset uint64
+	err    error
+}
+
 type ReadResult struct {
 	Type       string `json:"type"`
 	TerminalID string `json:"terminal_id"`
@@ -69,13 +90,13 @@ type Descriptor struct {
 
 func (m *Manager) get(id string) (*terminal, error) {
 	if id == "" || len(id) > 128 {
-		return nil, errors.New("invalid terminal_id")
+		return nil, ErrInvalidID
 	}
 	m.mu.Lock()
 	t := m.terms[id]
 	m.mu.Unlock()
 	if t == nil {
-		return nil, errors.New("terminal not found or already closed")
+		return nil, ErrNotFound
 	}
 	t.mu.Lock()
 	t.lastUse = time.Now()
@@ -89,8 +110,8 @@ func (m *Manager) Create(rows, cols int, pwd string) (Descriptor, error) {
 	if cols == 0 {
 		cols = 80
 	}
-	if rows < 10 || rows > 200 || cols < 20 || cols > 400 {
-		return Descriptor{}, errors.New("invalid terminal dimensions")
+	if !validSize(rows, cols) {
+		return Descriptor{}, ErrInvalidSize
 	}
 	var workspace *Workspace
 	if pwd == "" {
@@ -128,25 +149,23 @@ func (m *Manager) Create(rows, cols int, pwd string) (Descriptor, error) {
 	if err != nil {
 		return Descriptor{}, err
 	}
-	t := &terminal{id: id, pwd: pwd, workspace: workspace, cmd: cmd, pty: stream, updates: make(chan struct{}, 1), done: make(chan struct{}), readDone: make(chan struct{}), running: true, lastUse: time.Now()}
+	t := &terminal{
+		id: id, pwd: pwd, workspace: workspace, cmd: cmd, pty: stream,
+		updates: make(chan struct{}), input: make(chan inputWrite, inputQueueSize),
+		done: make(chan struct{}), readDone: make(chan struct{}), running: true, lastUse: time.Now(),
+	}
 	m.terms[id] = t
 	go t.readLoop()
+	go t.writeLoop()
 	go t.waitLoop()
 	return Descriptor{ID: id, PWD: pwd, Workspace: workspace, Running: true}, nil
 }
 func (t *terminal) notifyLocked() {
-	select {
-	case t.updates <- struct{}{}:
-	default:
-	}
+	close(t.updates)
+	t.updates = make(chan struct{})
 }
 func (t *terminal) readLoop() {
 	defer close(t.readDone)
-	defer func() {
-		t.mu.Lock()
-		t.notifyLocked()
-		t.mu.Unlock()
-	}()
 	buf := make([]byte, 8192)
 	for {
 		n, err := t.pty.Read(buf)
@@ -194,9 +213,8 @@ func (t *terminal) waitLoop() {
 	t.mu.Unlock()
 	close(t.done)
 }
-func (t *terminal) snapshot(offset uint64, maxBytes int) ReadResult {
+func (t *terminal) snapshot(offset uint64, maxBytes int) (ReadResult, <-chan struct{}) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	result := ReadResult{Type: "terminal_output", TerminalID: t.id, Running: t.running, ExitCode: t.exitCode}
 	if offset < t.floor {
 		result.Truncated = true
@@ -211,11 +229,13 @@ func (t *terminal) snapshot(offset uint64, maxBytes int) ReadResult {
 		length = maxBytes
 	}
 	data := append([]byte(nil), t.output[pos:pos+length]...)
+	updates := t.updates
+	t.mu.Unlock()
 	result.Offset = offset
 	result.NextOffset = offset + uint64(length)
 	result.Text = strings.ToValidUTF8(string(data), "\uFFFD")
 	result.DataBase64 = base64.StdEncoding.EncodeToString(data)
-	return result
+	return result, updates
 }
 func (t *terminal) Read(offset uint64, maxBytes, waitMS int) ReadResult {
 	if maxBytes <= 0 {
@@ -230,19 +250,114 @@ func (t *terminal) Read(offset uint64, maxBytes, waitMS int) ReadResult {
 	if waitMS > MaxWaitMS {
 		waitMS = MaxWaitMS
 	}
-	result := t.snapshot(offset, maxBytes)
+	result, updates := t.snapshot(offset, maxBytes)
 	if waitMS == 0 || !result.Running || result.Truncated || result.NextOffset > offset {
 		return result
 	}
 	timer := time.NewTimer(time.Duration(waitMS) * time.Millisecond)
 	defer timer.Stop()
 	select {
-	case <-t.updates:
-	case <-t.done:
+	case <-updates:
 	case <-timer.C:
 	}
-	return t.snapshot(offset, maxBytes)
+	result, _ = t.snapshot(offset, maxBytes)
+	return result
 }
+
+func validSize(rows, cols int) bool {
+	return rows >= 10 && rows <= 200 && cols >= 20 && cols <= 400
+}
+
+func (t *terminal) queueWrite(input inputWrite) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.running || t.closing {
+		return ErrNotFound
+	}
+	select {
+	case t.input <- input:
+		return nil
+	default:
+		return ErrInputFull
+	}
+}
+
+func (t *terminal) writeLoop() {
+	for {
+		select {
+		case <-t.done:
+			return
+		case input := <-t.input:
+			t.mu.Lock()
+			offset, active := t.next, t.running && !t.closing
+			t.mu.Unlock()
+			if !active {
+				return
+			}
+			n, err := t.pty.Write(input.data)
+			if err == nil && n != len(input.data) {
+				err = io.ErrShortWrite
+			}
+			if input.result != nil {
+				input.result <- writeResult{offset: offset, err: err}
+			}
+		}
+	}
+}
+
+func (m *Manager) Input(id string, data []byte) error {
+	if len(data) == 0 || len(data) > MaxCommandBytes {
+		return ErrInvalidInput
+	}
+	t, err := m.get(id)
+	if err != nil {
+		return err
+	}
+	return t.queueWrite(inputWrite{data: append([]byte(nil), data...)})
+}
+
+func (m *Manager) Resize(id string, rows, cols int) error {
+	if !validSize(rows, cols) {
+		return ErrInvalidSize
+	}
+	t, err := m.get(id)
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.running || t.closing {
+		return ErrNotFound
+	}
+	return resizeShell(t.pty, rows, cols)
+}
+
+type OutputStream struct{ terminal *terminal }
+
+func (m *Manager) Output(id string) (OutputStream, error) {
+	t, err := m.get(id)
+	return OutputStream{terminal: t}, err
+}
+
+func (s OutputStream) Next(ctx context.Context, offset uint64) (ReadResult, error) {
+	for ctx.Err() == nil {
+		result, updates := s.terminal.snapshot(offset, MaxReadBytes)
+		if result.DataBase64 != "" || result.Truncated {
+			return result, nil
+		}
+		if !result.Running {
+			result.Type = "terminal_exit"
+			return result, nil
+		}
+		offset = result.NextOffset
+		select {
+		case <-updates:
+		case <-ctx.Done():
+		}
+	}
+	return ReadResult{}, ctx.Err()
+}
+
 func (m *Manager) Execute(id, command string, waitMS int) (ReadResult, error) {
 	if command == "" || len(command) > MaxCommandBytes || !utf8.ValidString(command) || strings.ContainsRune(command, '\x00') {
 		return ReadResult{}, errors.New("invalid or oversized terminal command")
@@ -251,19 +366,26 @@ func (m *Manager) Execute(id, command string, waitMS int) (ReadResult, error) {
 	if err != nil {
 		return ReadResult{}, err
 	}
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-	t.mu.Lock()
-	if !t.running {
-		t.mu.Unlock()
-		return ReadResult{}, errors.New("terminal process has exited")
+	t.executeMu.Lock()
+	defer t.executeMu.Unlock()
+	resultCh := make(chan writeResult, 1)
+	if err = t.queueWrite(inputWrite{data: []byte(command + "\n"), result: resultCh}); err != nil {
+		return ReadResult{}, err
 	}
-	start := t.next
-	t.mu.Unlock()
-	if _, err = io.WriteString(t.pty, command+"\n"); err != nil {
+	var write writeResult
+	select {
+	case write = <-resultCh:
+	case <-t.done:
+		select {
+		case write = <-resultCh:
+		default:
+			return ReadResult{}, ErrNotFound
+		}
+	}
+	if write.err != nil {
 		return ReadResult{}, errors.New("terminal write failed")
 	}
-	result := t.Read(start, MaxReadBytes, waitMS)
+	result := t.Read(write.offset, MaxReadBytes, waitMS)
 	result.Type = "terminal_executed"
 	return result, nil
 }
@@ -286,9 +408,13 @@ func (m *Manager) List() []Descriptor {
 	return res
 }
 func (t *terminal) close() {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-	stopShell(t.cmd)
+	t.mu.Lock()
+	t.closing = true
+	running := t.running
+	t.mu.Unlock()
+	if running {
+		stopShell(t.cmd)
+	}
 	_ = t.pty.Close()
 	select {
 	case <-t.done:
@@ -303,7 +429,7 @@ func (m *Manager) Close(id string) error {
 	}
 	m.mu.Unlock()
 	if t == nil {
-		return errors.New("terminal not found or already closed")
+		return ErrNotFound
 	}
 	t.close()
 	return nil

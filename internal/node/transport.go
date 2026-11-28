@@ -41,6 +41,7 @@ type Message struct {
 	MCPTool        string          `json:"mcp_tool,omitempty"`
 	Arguments      json.RawMessage `json:"arguments,omitempty"`
 	TerminalID     string          `json:"terminal_id,omitempty"`
+	TerminalInput  string          `json:"data_base64,omitempty"`
 	Command        string          `json:"command,omitempty"`
 	Offset         uint64          `json:"offset,omitempty"`
 	MaxBytes       int             `json:"max_bytes,omitempty"`
@@ -330,7 +331,7 @@ func (n *Node) handleTCP(conn net.Conn) {
 			return
 		case "tools_list":
 			_ = p.send(map[string]any{"type": "tools_list", "tools": n.builtinTools()})
-		case "workspace_list", "terminal_create", "terminal_execute", "terminal_read", "terminal_close", "terminal_list":
+		case "workspace_list", "terminal_create", "terminal_execute", "terminal_input", "terminal_resize", "terminal_read", "terminal_close", "terminal_delete", "terminal_list":
 			n.handleTerminal(p, msg)
 		case "agent_open", "agent_send", "agent_steer", "agent_events", "agent_respond", "agent_interrupt", "agent_status", "agent_list", "agent_close":
 			n.handleAgent(p, msg)

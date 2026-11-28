@@ -92,6 +92,17 @@ func secureDataRequest(r *http.Request) bool {
 	return err == nil && net.ParseIP(host).IsLoopback()
 }
 func (n *Node) serveRPCPeer(p *peer, pollDefault bool) {
+	terminalStreams := terminalPeerStreams{
+		node: n, owner: p.clientID, ctx: context.Background(),
+		send: func(event terminalStreamFrame) error {
+			err := p.send(event)
+			if err != nil {
+				_ = p.conn.Close()
+			}
+			return err
+		},
+	}
+	defer terminalStreams.close()
 	subs := map[string]func(){}
 	defer func() {
 		for _, cancel := range subs {
@@ -106,6 +117,15 @@ func (n *Node) serveRPCPeer(p *peer, pollDefault bool) {
 		req, err := rpc.Decode(raw)
 		if err != nil {
 			_ = p.send(rpc.Reply{ID: "", Error: &rpc.Error{Code: "invalid_request", Message: "Invalid request"}})
+			continue
+		}
+		if reply, start := terminalStreams.handle(req); reply != nil {
+			if p.send(reply) != nil {
+				return
+			}
+			if start != nil {
+				go start()
+			}
 			continue
 		}
 		reply := n.rpc.Dispatch(p.clientID, req)
@@ -209,7 +229,8 @@ func (n *Node) capabilities() map[string]any {
 		operations = append(operations, "attachment.upload_chunk", "tools.list")
 	}
 	if n.Terminals != nil {
-		operations = append(operations, "workspace.list", "terminal.create", "terminal.execute", "terminal.read", "terminal.close", "terminal.list")
+		operations = append(operations, "workspace.list", "terminal.create", "terminal.execute", "terminal.input", "terminal.resize",
+			"terminal.read", "terminal.close", "terminal.delete", "terminal.list", "terminal.attach", "terminal.detach")
 	}
 	if n.Agents != nil {
 		operations = append(operations, "agent.open", "agent.send", "agent.steer", "agent.respond", "agent.interrupt", "agent.events", "agent.status", "agent.list", "agent.close")
@@ -378,6 +399,7 @@ func (n *Node) registerV5(mux *http.ServeMux) {
 	}
 	mux.HandleFunc("POST /v1/rpc", secure(n.rpcHTTP(n.bearer, nil)))
 	mux.HandleFunc("GET /v1/events", secure(n.eventsHTTP(n.bearer)))
+	mux.HandleFunc("GET /v1/terminal/events", secure(n.terminalEventsHTTP))
 
 	mux.HandleFunc("GET /v1/ws", func(w http.ResponseWriter, r *http.Request) {
 		if !secureDataRequest(r) {
@@ -432,6 +454,18 @@ func (n *Node) registerV5(mux *http.ServeMux) {
 			defer cancel()
 			return c.Write(ctx, websocket.MessageText, b)
 		}
+		send := func(value any) error {
+			b, err := json.Marshal(value)
+			if err != nil {
+				return err
+			}
+			return write(b)
+		}
+		terminalStreams := terminalPeerStreams{
+			node: n, owner: id, ctx: r.Context(),
+			send: func(event terminalStreamFrame) error { return send(event) },
+		}
+		defer terminalStreams.close()
 		for {
 			typ, raw, err := c.Read(r.Context())
 			if err != nil || typ != websocket.MessageText || !n.paired(id) {
@@ -445,17 +479,22 @@ func (n *Node) registerV5(mux *http.ServeMux) {
 				}
 				continue
 			}
+			if reply, start := terminalStreams.handle(req); reply != nil {
+				if send(reply) != nil {
+					return
+				}
+				if start != nil {
+					go start()
+				}
+				continue
+			}
 			reply := n.rpc.Dispatch(id, req)
 			if reply.OK && opensSession(req) && subs[req.SessionID] == nil {
 				ch, cancel, err := n.rpc.Subscribe(id, req.SessionID)
 				if err == nil {
 					subs[req.SessionID] = cancel
 					go n.forwardEvents(id, req.SessionID, openCursor(req), ch, func(event chatsession.Event) error {
-						b, err := json.Marshal(event)
-						if err != nil {
-							return err
-						}
-						return write(b)
+						return send(event)
 					})
 				} else {
 					reply = subscriptionFailure(req.ID, err)
@@ -467,8 +506,7 @@ func (n *Node) registerV5(mux *http.ServeMux) {
 					delete(subs, req.SessionID)
 				}
 			}
-			b, err := json.Marshal(reply)
-			if err != nil || write(b) != nil {
+			if send(reply) != nil {
 				return
 			}
 		}

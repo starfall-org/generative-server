@@ -42,6 +42,9 @@ func startShell(cwd string, rows, cols int) (*exec.Cmd, io.ReadWriteCloser, erro
 	}
 	return cmd, master, nil
 }
+func resizeShell(stream io.ReadWriteCloser, rows, cols int) error {
+	return pty.Setsize(stream.(*os.File), &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
+}
 func stopShell(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
